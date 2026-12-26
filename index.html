@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TaskSpace</title>
+    <script>
+      // 启动异常可视化：脚本加载或运行失败时在页面上直接显示原因，避免只看到空白页。
+      (function () {
+        function show(message) {
+          var box = document.getElementById("boot-error");
+          if (!box) {
+            box = document.createElement("pre");
+            box.id = "boot-error";
+            box.style.cssText =
+              "position:fixed;inset:0;z-index:99999;margin:0;padding:16px;" +
+              "background:#fff;color:#b91c1c;font:12px/1.5 Consolas,monospace;" +
+              "white-space:pre-wrap;overflow:auto";
+            (document.body || document.documentElement).appendChild(box);
+          }
+          box.textContent += message + "\n";
+        }
+        window.addEventListener(
+          "error",
+          function (event) {
+            var target = event.target;
+            if (target && target !== window && target.tagName) {
+              show(
+                "[资源加载失败] " +
+                  target.tagName.toLowerCase() +
+                  " " +
+                  (target.src || target.href || ""),
+              );
+              return;
+            }
+            show(
+              "[脚本错误] " +
+                (event.message || "unknown") +
+                " @ " +
+                (event.filename || "") +
+                ":" +
+                (event.lineno || 0) +
+                ":" +
+                (event.colno || 0) +
+                (event.error && event.error.stack
+                  ? "\n" + event.error.stack
+                  : ""),
+            );
+          },
+          true,
+        );
+        window.addEventListener("unhandledrejection", function (event) {
+          var reason = event.reason;
+          show(
+            "[未处理的 Promise 异常] " +
+              (reason && reason.stack ? reason.stack : String(reason)),
+          );
+        });
+      })();
+      // 在首屏渲染前应用本地缓存的外观模式，尽量避免浅色/深色闪烁。
+      (function () {
+        try {
+          var raw = localStorage.getItem("taskspace.appearance");
+          var mode = "system";
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (
+              parsed &&
+              (parsed.mode === "light" ||
+                parsed.mode === "dark" ||
+                parsed.mode === "system")
+            ) {
+              mode = parsed.mode;
+            }
+          }
+          var dark =
+            mode === "dark" ||
+            (mode === "system" &&
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.dataset.theme = dark ? "dark" : "light";
+        } catch (e) {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-surface text-slate-800 antialiased">
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

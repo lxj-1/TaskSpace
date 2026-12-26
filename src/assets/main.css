@@ -1,0 +1,255 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * 设计 token：浅色 / 深色由 [data-theme] 切换；
+ * 强调色（--c-accent-*）由前端根据用户设置即时计算并写入根元素。
+ * 所有颜色使用空格分隔的 RGB 通道，便于 Tailwind 通过 <alpha-value> 支持透明度修饰符。
+ */
+:root {
+  color-scheme: light;
+
+  /* 中性色（浅色主题） */
+  --c-slate-50: 248 250 252;
+  --c-slate-100: 241 245 249;
+  --c-slate-200: 226 232 240;
+  --c-slate-300: 203 213 225;
+  --c-slate-400: 148 163 184;
+  --c-slate-500: 100 116 139;
+  --c-slate-600: 71 85 105;
+  --c-slate-700: 51 65 85;
+  --c-slate-800: 30 41 59;
+  --c-slate-900: 15 23 42;
+
+  --c-bg: 248 250 252;
+  --c-surface-raised: 255 255 255;
+  --c-surface-muted: 241 245 249;
+  --c-overlay: 15 23 42;
+
+  /* 默认强调色（蓝色） */
+  --c-accent: 59 130 246;
+  --c-accent-hover: 50 111 222;
+  --c-accent-active: 42 94 192;
+  --c-accent-soft: 232 240 254;
+  --c-accent-strong: 45 104 200;
+  --c-accent-fg: 255 255 255;
+
+  /* 状态语义色（独立于强调色） */
+  --c-emerald-50: 236 253 245;
+  --c-emerald-100: 209 250 229;
+  --c-emerald-200: 167 243 208;
+  --c-emerald-400: 52 211 153;
+  --c-emerald-500: 16 185 129;
+  --c-emerald-600: 5 150 105;
+  --c-emerald-700: 4 120 87;
+
+  --c-amber-50: 255 251 235;
+  --c-amber-100: 254 243 199;
+  --c-amber-200: 253 230 138;
+  --c-amber-500: 245 158 11;
+  --c-amber-600: 217 119 6;
+  --c-amber-700: 180 83 9;
+  --c-amber-800: 146 64 14;
+  --c-amber-900: 120 53 15;
+
+  --c-rose-50: 255 241 242;
+  --c-rose-200: 254 205 211;
+  --c-rose-400: 251 113 133;
+  --c-rose-500: 244 63 94;
+  --c-rose-600: 225 29 72;
+  --c-rose-700: 190 18 60;
+
+  --c-violet-50: 245 243 255;
+  --c-violet-100: 237 233 254;
+  --c-violet-200: 221 214 254;
+  --c-violet-400: 167 139 250;
+  --c-violet-500: 139 92 246;
+  --c-violet-600: 124 58 237;
+  --c-violet-700: 109 40 217;
+
+  --c-sky-50: 240 249 255;
+  --c-sky-100: 224 242 254;
+  --c-sky-400: 56 189 248;
+  --c-sky-500: 14 165 233;
+  --c-sky-600: 2 132 199;
+  --c-sky-700: 3 105 161;
+
+  --shadow-panel: 0 1px 2px rgba(15, 23, 42, 0.06), 0 4px 16px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 深色主题下翻转中性色语义：低编号为深色表面，高编号为浅色文字 */
+  --c-slate-50: 26 36 54;
+  --c-slate-100: 34 47 70;
+  --c-slate-200: 51 65 88;
+  --c-slate-300: 71 88 114;
+  --c-slate-400: 148 163 184;
+  --c-slate-500: 164 180 202;
+  --c-slate-600: 203 213 225;
+  --c-slate-700: 219 228 240;
+  --c-slate-800: 238 243 249;
+  --c-slate-900: 248 250 252;
+
+  --c-bg: 11 17 30;
+  --c-surface-raised: 20 29 47;
+  --c-surface-muted: 27 39 60;
+  --c-overlay: 0 0 0;
+
+  --c-emerald-50: 17 48 40;
+  --c-emerald-100: 20 60 48;
+  --c-emerald-200: 24 78 60;
+  --c-emerald-400: 52 211 153;
+  --c-emerald-500: 52 211 153;
+  --c-emerald-600: 52 211 153;
+  --c-emerald-700: 110 231 183;
+
+  --c-amber-50: 51 37 15;
+  --c-amber-100: 58 43 18;
+  --c-amber-200: 120 63 18;
+  --c-amber-500: 245 158 11;
+  --c-amber-600: 251 191 36;
+  --c-amber-700: 252 211 77;
+  --c-amber-800: 253 230 138;
+  --c-amber-900: 254 243 199;
+
+  --c-rose-50: 58 22 32;
+  --c-rose-200: 110 35 45;
+  --c-rose-400: 251 113 133;
+  --c-rose-500: 244 63 94;
+  --c-rose-600: 251 113 133;
+  --c-rose-700: 253 164 175;
+
+  --c-violet-50: 42 31 71;
+  --c-violet-100: 52 38 88;
+  --c-violet-200: 74 55 122;
+  --c-violet-400: 167 139 250;
+  --c-violet-500: 167 139 250;
+  --c-violet-600: 167 139 250;
+  --c-violet-700: 196 181 253;
+
+  --c-sky-50: 15 35 52;
+  --c-sky-100: 18 44 66;
+  --c-sky-400: 56 189 248;
+  --c-sky-500: 56 189 248;
+  --c-sky-600: 56 189 248;
+  --c-sky-700: 125 211 252;
+
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 16px rgba(0, 0, 0, 0.25);
+}
+
+@layer base {
+  html,
+  body,
+  #app {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-surface text-slate-800 antialiased;
+    font-feature-settings: "tnum";
+  }
+
+  ::selection {
+    background-color: rgb(var(--c-accent) / 0.22);
+  }
+
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator,
+  input[type="date"]::-webkit-calendar-picker-indicator {
+    opacity: 0.55;
+    cursor: pointer;
+  }
+
+  [data-theme="dark"] input[type="datetime-local"]::-webkit-calendar-picker-indicator,
+  [data-theme="dark"] input[type="date"]::-webkit-calendar-picker-indicator {
+    filter: invert(0.8);
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-accent-fg transition-colors hover:bg-accent-hover active:bg-accent-active focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-surface-raised px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-inset ring-slate-200 transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-sm font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#e11d48] px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-[#be123c] focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .btn-icon {
+    @apply inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .input {
+    @apply w-full rounded-lg border border-slate-200 bg-surface-raised px-3 py-1.5 text-sm text-slate-800 placeholder:text-slate-400 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/20;
+  }
+
+  .label {
+    @apply mb-1 block text-xs font-medium text-slate-500;
+  }
+
+  .card {
+    @apply rounded-xl bg-surface-raised shadow-panel ring-1 ring-slate-200/70;
+  }
+
+  .tag {
+    @apply inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4;
+  }
+
+  .section-title {
+    @apply text-xs font-semibold uppercase tracking-wider text-slate-400;
+  }
+}
+
+/* 细滚动条 */
+.scroll-area {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--c-slate-300)) transparent;
+}
+.scroll-area::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.scroll-area::-webkit-scrollbar-thumb {
+  background: rgb(var(--c-slate-300));
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.scroll-area::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.15s ease;
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+.pop-enter-active,
+.pop-leave-active {
+  transition:
+    opacity 0.15s ease,
+    transform 0.15s ease;
+}
+.pop-enter-from,
+.pop-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+}

@@ -1,0 +1,26 @@
+# Dependencies / build output
+node_modules/
+dist/
+src-tauri/target/
+
+# Rust
+src-tauri/gen/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local runtime data (should never live in source tree)
+*.db
+*.db-wal
+*.db-shm
+TaskSpaceData/
+
+# Local assistant notes
+.workbuddy/
