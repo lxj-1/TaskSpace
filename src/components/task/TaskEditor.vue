@@ -6,16 +6,20 @@ import Modal from "@/components/common/Modal.vue";
 import { errorMessage } from "@/services/apiError";
 import { taskApi } from "@/services/taskApi";
 import { templateApi } from "@/services/templateApi";
+import { groupStore } from "@/stores/group";
+import { settingsStore } from "@/stores/settings";
 import { taskStore } from "@/stores/task";
 import { uiStore } from "@/stores/ui";
 import { workspaceStore } from "@/stores/workspace";
 import type { TaskTemplate } from "@/types/template";
 import { fromDateTimeLocal, toDateTimeLocal } from "@/utils/format";
+import { groupDisplayName } from "@/utils/group";
 
 const editor = computed(() => uiStore.state.taskEditor);
 const wsId = computed(() => workspaceStore.state.activeId);
 
 const templates = ref<TaskTemplate[]>([]);
+const NEW_GROUP = "__new__";
 const form = reactive({
   title: "",
   description: "",
@@ -24,7 +28,13 @@ const form = reactive({
   priority: 0,
   templateId: "",
   scheduledDate: "",
+  currentAction: "",
+  /** 子串值："" 表示未归类；__new__ 表示新建事项；其余为事项 ID */
+  groupId: "",
+  newGroupName: "",
 });
+const groups = computed(() => groupStore.state.groups);
+const requireGroup = computed(() => settingsStore.requireTaskGroup.value);
 const completedStepIds = ref<string[]>([]);
 const error = ref("");
 const saving = ref(false);
@@ -52,17 +62,30 @@ watch(
     form.reminderAt = "";
     form.priority = 0;
     form.templateId = "";
+    form.currentAction = "";
+    form.newGroupName = "";
     form.scheduledDate =
       editor.value.mode === "create" ? (editor.value.scheduledDate ?? "") : "";
+    form.groupId =
+      editor.value.mode === "create" ? (editor.value.presetGroupId ?? "") : "";
     completedStepIds.value = [];
     templates.value = [];
 
     if (!wsId.value) return;
 
+    if (!groupStore.state.loaded) {
+      void groupStore.loadGroups();
+    }
+    void settingsStore.ensureSettings();
+
     if (editor.value.mode === "create") {
       loading.value = true;
       try {
-        templates.value = await templateApi.list(wsId.value);
+        const [tpls] = await Promise.all([
+          templateApi.list(wsId.value),
+          groupStore.loadGroups(),
+        ]);
+        templates.value = tpls;
       } catch {
         templates.value = [];
       } finally {
@@ -71,9 +94,14 @@ watch(
     } else if (editor.value.taskId) {
       loading.value = true;
       try {
-        const detail = await taskApi.get(wsId.value, editor.value.taskId);
+        const [detail] = await Promise.all([
+          taskApi.get(wsId.value, editor.value.taskId),
+          groupStore.loadGroups(),
+        ]);
         form.title = detail.task.title;
         form.description = detail.task.description;
+        form.currentAction = detail.task.currentAction;
+        form.groupId = detail.task.groupId ?? "";
         form.dueAt = toDateTimeLocal(detail.task.dueAt);
         form.priority = detail.task.priority;
         form.scheduledDate = detail.task.scheduledDate ?? "";
@@ -118,6 +146,27 @@ async function save() {
     return;
   }
 
+  let groupId: string | null = null;
+  if (form.groupId === NEW_GROUP) {
+    const newName = form.newGroupName.trim();
+    if (!newName) {
+      error.value = "请输入新事项名称";
+      return;
+    }
+    const created = await groupStore.createGroup(newName);
+    if (!created) {
+      error.value = "新建事项失败，请重试";
+      return;
+    }
+    groupId = created.id;
+  } else {
+    groupId = form.groupId || null;
+  }
+  if (editor.value.mode === "create" && requireGroup.value && !groupId) {
+    error.value = "请选择所属事项，或新建一个事项";
+    return;
+  }
+
   saving.value = true;
   if (editor.value.mode === "create") {
     let reminderAt: number | null = null;
@@ -138,6 +187,8 @@ async function save() {
       templateId: form.templateId || null,
       completedStepIds: form.templateId ? [...completedStepIds.value] : [],
       scheduledDate,
+      groupId,
+      currentAction: form.currentAction.trim() || null,
     });
     saving.value = false;
     if (created) uiStore.closeTaskEditor();
@@ -154,6 +205,8 @@ async function save() {
       priority: form.priority,
       dueAt,
       scheduledDate,
+      groupId,
+      currentAction: form.currentAction.trim(),
     });
     saving.value = false;
     if (updated) {
@@ -195,6 +248,45 @@ async function save() {
           placeholder="要做什么？"
           autocomplete="off"
         />
+      </div>
+
+      <div>
+        <label class="label" for="task-current-action">当前行动（可选）</label>
+        <input
+          id="task-current-action"
+          v-model="form.currentAction"
+          class="input"
+          type="text"
+          maxlength="500"
+          placeholder="当前最应该执行的具体行动，例如：先确认初始化时序"
+          autocomplete="off"
+        />
+      </div>
+
+      <div>
+        <label class="label" for="task-group">
+          所属事项{{ requireGroup && editor.mode === "create" ? " *" : "（可选）" }}
+        </label>
+        <select id="task-group" v-model="form.groupId" class="input">
+          <option value="">不归入任何事项</option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupDisplayName(g) }}</option>
+          <option :value="NEW_GROUP">＋ 新建事项…</option>
+        </select>
+        <input
+          v-if="form.groupId === NEW_GROUP"
+          v-model="form.newGroupName"
+          class="input mt-1.5"
+          type="text"
+          maxlength="100"
+          placeholder="输入新事项名称，保存时一并创建"
+          autocomplete="off"
+        />
+        <p
+          v-if="requireGroup && editor.mode === 'create'"
+          class="mt-1 text-[11px] leading-4 text-slate-400"
+        >
+          已在设置中开启「创建任务时必须选择所属事项」；从事项详情页创建时会自动继承该事项。
+        </p>
       </div>
 
       <div>
@@ -348,7 +440,7 @@ async function save() {
         v-if="editor.mode === 'edit'"
         class="rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-500"
       >
-        提醒时间、步骤、过程记录与完成说明请在右侧详情面板中管理；计划完成日期可在此处或详情面板中调整。
+        提醒时间、步骤、过程记录与完成说明请在右侧详情面板中管理；计划完成日期、当前行动与所属事项可在此处或详情面板中调整。
       </p>
 
       <p v-if="error" class="text-xs font-medium text-rose-600">{{ error }}</p>

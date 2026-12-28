@@ -6,6 +6,7 @@ import AppIcon from "@/components/common/AppIcon.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import AppearanceSettings from "@/components/settings/AppearanceSettings.vue";
 import GlobalShortcutSettings from "@/components/settings/GlobalShortcutSettings.vue";
+import TaskPreferencesSettings from "@/components/settings/TaskPreferencesSettings.vue";
 import { errorMessage } from "@/services/apiError";
 import { workspaceApi } from "@/services/workspaceApi";
 import { settingsStore } from "@/stores/settings";
@@ -79,7 +80,7 @@ async function chooseBackupDirAndBackup() {
     backingUp.value = true;
     const result = await workspaceApi.backup(backupWorkspaceId.value, dir);
     lastBackupPath.value = result.path;
-    uiStore.toast.success("数据库备份完成");
+    uiStore.toast.success("备份完成（数据库与附件）");
   } catch (err) {
     uiStore.toast.error(errorMessage(err));
   } finally {
@@ -178,6 +179,9 @@ async function confirmRestore() {
 
       <!-- 全局快捷添加 -->
       <GlobalShortcutSettings />
+
+      <!-- 待办偏好 -->
+      <TaskPreferencesSettings />
 
       <!-- 工作空间管理 -->
       <section class="card overflow-hidden">
@@ -386,6 +390,13 @@ async function confirmRestore() {
                 <p>工作空间：{{ pickedBackup.workspaceName }}</p>
                 <p>Schema 版本：v{{ pickedBackup.schemaVersion }}</p>
                 <p>创建时间：{{ formatDateTime(pickedBackup.createdAt) }}</p>
+                <p>附件：{{ pickedBackup.attachmentCount }} 个</p>
+                <p
+                  v-if="pickedBackup.missingAttachments.length"
+                  class="break-words text-amber-700"
+                >
+                  缺失附件文件：{{ pickedBackup.missingAttachments.join("、") }}
+                </p>
               </div>
             </template>
             <p v-else class="text-slate-500">正在校验备份文件…</p>

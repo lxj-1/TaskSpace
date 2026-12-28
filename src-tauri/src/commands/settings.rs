@@ -4,6 +4,7 @@ use crate::commands::run_blocking;
 use crate::errors::ApiError;
 use crate::services::settings_service::{
     AppSettings, SetLastWorkspaceInput, UpdateAppearanceInput, UpdateGlobalShortcutInput,
+    UpdateTaskSettingsInput,
 };
 use crate::shortcut::ShortcutStatus;
 use crate::state::AppState;
@@ -20,6 +21,15 @@ pub async fn settings_update_appearance(
 ) -> Result<AppSettings, ApiError> {
     let settings = state.settings.clone();
     run_blocking(move || settings.update_appearance(input)).await
+}
+
+#[tauri::command]
+pub async fn settings_update_task_settings(
+    state: State<'_, AppState>,
+    input: UpdateTaskSettingsInput,
+) -> Result<AppSettings, ApiError> {
+    let settings = state.settings.clone();
+    run_blocking(move || settings.update_task_settings(input)).await
 }
 
 #[tauri::command]

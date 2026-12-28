@@ -52,4 +52,6 @@ export interface CreateTaskFromTemplateInput {
   priority?: number;
   /** 预勾选为已完成的模板步骤 ID */
   completedStepIds?: string[];
+  groupId?: string | null;
+  currentAction?: string | null;
 }

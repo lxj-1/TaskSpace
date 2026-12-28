@@ -371,6 +371,8 @@ impl WorkspaceManager {
         if get_meta_value(&conn, META_AGENT_ENABLED)?.is_none() {
             let _ = set_meta_value(&conn, META_AGENT_ENABLED, "1");
         }
+        // 处理上次删除附件失败或崩溃遗留的物理文件清理队列（尽力而为）。
+        let _ = crate::services::attachment_service::process_pending_cleanup(&conn, &workspace_dir);
         drop(conn);
 
         if manifest.is_none() {

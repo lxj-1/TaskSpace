@@ -182,6 +182,18 @@ pub async fn task_create_superseding(
 }
 
 #[tauri::command]
+pub async fn task_create_following(
+    state: State<'_, AppState>,
+    input: CreateRelatedTaskInput,
+) -> Result<TaskDetail, ApiError> {
+    let db = state
+        .workspaces
+        .get_open_db(&input.workspace_id)
+        .map_err(ApiError::from)?;
+    run_blocking(move || TaskService::new(db).create_following_task(input)).await
+}
+
+#[tauri::command]
 pub async fn task_schedule_batch(
     state: State<'_, AppState>,
     input: ScheduleTasksInput,

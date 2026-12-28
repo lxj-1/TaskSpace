@@ -8,6 +8,7 @@ import ToastHost from "@/components/common/ToastHost.vue";
 import TaskDetail from "@/components/task/TaskDetail.vue";
 import TaskEditor from "@/components/task/TaskEditor.vue";
 import { calendarStore } from "@/stores/calendar";
+import { groupStore } from "@/stores/group";
 import { settingsStore } from "@/stores/settings";
 import { taskStore } from "@/stores/task";
 import { uiStore } from "@/stores/ui";
@@ -25,9 +26,12 @@ watch(
   () => workspaceStore.state.activeId,
   async (id) => {
     taskStore.reset();
+    groupStore.reset();
     // 工作空间切换后立即清空旧日历数据，避免串数据
     calendarStore.reset();
-    if (id) await taskStore.loadLists();
+    if (id) {
+      await Promise.all([taskStore.loadLists(), groupStore.loadGroups()]);
+    }
     // 若当前正停留在日历页，重置后按新工作空间重新加载
     calendarStore.refreshIfActive();
   },
@@ -74,6 +78,7 @@ onMounted(async () => {
     if (!workspaceStore.state.activeId) return;
     await taskStore.loadLists();
     if (taskStore.state.selectedId) await taskStore.refreshDetail();
+    groupStore.refreshIfLoaded();
     calendarStore.refreshIfActive();
   })
     .then((unlisten) => {
@@ -81,6 +86,7 @@ onMounted(async () => {
     })
     .catch(() => {});
   void settingsStore.loadAppInfo();
+  void settingsStore.loadSettings();
   await workspaceStore.init();
   // 若初始化时 activeId 已在监听器注册前就绪，watch 仍会触发；此处兜底。
   if (workspaceStore.state.activeId && taskStore.state.pending.length === 0) {

@@ -5,7 +5,7 @@ use crate::models::task::{Task, TaskSummary};
 
 const TASK_COLUMNS: &str = "id, title, description, status, priority, created_at, updated_at, \
                             due_at, completed_at, completion_note, template_id, deleted_at, \
-                            scheduled_date, status_reason, status_changed_at";
+                            scheduled_date, status_reason, status_changed_at, group_id, current_action";
 
 fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -24,6 +24,8 @@ fn map_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         scheduled_date: row.get(12)?,
         status_reason: row.get(13)?,
         status_changed_at: row.get(14)?,
+        group_id: row.get(15)?,
+        current_action: row.get(16)?,
     })
 }
 
@@ -32,8 +34,8 @@ pub fn insert(conn: &Connection, task: &Task) -> AppResult<()> {
         "INSERT INTO tasks (
             id, title, description, status, priority, created_at, updated_at,
             due_at, completed_at, completion_note, template_id, deleted_at, scheduled_date,
-            status_reason, status_changed_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            status_reason, status_changed_at, group_id, current_action
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             task.id,
             task.title,
@@ -50,6 +52,8 @@ pub fn insert(conn: &Connection, task: &Task) -> AppResult<()> {
             task.scheduled_date,
             task.status_reason,
             task.status_changed_at,
+            task.group_id,
+            task.current_action,
         ],
     )?;
     Ok(())
@@ -71,7 +75,9 @@ pub fn update(conn: &Connection, task: &Task) -> AppResult<()> {
             deleted_at = ?11,
             scheduled_date = ?12,
             status_reason = ?13,
-            status_changed_at = ?14
+            status_changed_at = ?14,
+            group_id = ?15,
+            current_action = ?16
          WHERE id = ?1",
         params![
             task.id,
@@ -88,6 +94,8 @@ pub fn update(conn: &Connection, task: &Task) -> AppResult<()> {
             task.scheduled_date,
             task.status_reason,
             task.status_changed_at,
+            task.group_id,
+            task.current_action,
         ],
     )?;
     Ok(())
@@ -109,7 +117,9 @@ SELECT t.id, t.title, t.description, t.status, t.priority, t.created_at, t.updat
        (SELECT r.remind_at FROM reminders r WHERE r.task_id = t.id AND r.status = 0 LIMIT 1) AS reminder_at,
        t.scheduled_date,
        t.status_reason,
-       t.status_changed_at
+       t.status_changed_at,
+       t.group_id,
+       t.current_action
 FROM tasks t
 ";
 
@@ -132,6 +142,8 @@ fn map_summary(row: &Row<'_>) -> rusqlite::Result<TaskSummary> {
         scheduled_date: row.get(14)?,
         status_reason: row.get(15)?,
         status_changed_at: row.get(16)?,
+        group_id: row.get(17)?,
+        current_action: row.get(18)?,
     })
 }
 
@@ -181,6 +193,16 @@ pub fn list_terminated(conn: &Connection) -> AppResult<Vec<TaskSummary>> {
          ORDER BY COALESCE(t.status_changed_at, t.updated_at) DESC, t.updated_at DESC"
     );
     query_summaries(conn, &sql, [])
+}
+
+/// 某个事项下的全部未删除任务（所有状态），待办优先，其次按状态变更时间倒序。
+pub fn list_by_group(conn: &Connection, group_id: &str) -> AppResult<Vec<TaskSummary>> {
+    let sql = format!(
+        "{SUMMARY_SELECT}
+         WHERE t.deleted_at IS NULL AND t.group_id = ?1
+         ORDER BY (t.status = 0) DESC, COALESCE(t.status_changed_at, t.updated_at) DESC, t.created_at DESC"
+    );
+    query_summaries(conn, &sql, params![group_id])
 }
 
 /// 计划日期落在 `[start_date, end_date]` 内的未完成、未删除任务。

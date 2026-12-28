@@ -87,4 +87,10 @@ pub struct CreateTaskFromTemplateInput {
     /// 预先勾选为已完成的模板步骤 ID。
     #[serde(default)]
     pub completed_step_ids: Vec<String>,
+    /// 可选：所属事项 ID。
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// 可选：当前行动。
+    #[serde(default)]
+    pub current_action: Option<String>,
 }

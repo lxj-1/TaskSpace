@@ -12,6 +12,8 @@ use crate::services::workspace_service::{
     read_db_workspace_id, set_meta_value, write_manifest, WorkspaceManifest, DATABASE_FILE,
     MANIFEST_VERSION, META_SCHEMA_VERSION, META_UPDATED_AT,
 };
+use crate::database::repositories::attachment_repository;
+use crate::services::attachment_service::{resolve_attachment_path, workspace_dir_of, ATTACHMENTS_DIR};
 use crate::utils::now_ms;
 use crate::workspace::manager::WorkspaceManager;
 use crate::workspace::registry::WorkspaceEntry;
@@ -31,6 +33,10 @@ pub struct BackupVerification {
     pub workspace_name: Option<String>,
     pub schema_version: Option<i64>,
     pub created_at: Option<i64>,
+    /// 备份包中附件元数据条数（旧版备份为 0）。
+    pub attachment_count: i64,
+    /// 备份包中缺失物理文件的附件原始文件名列表。
+    pub missing_attachments: Vec<String>,
 }
 
 struct BackupMeta {
@@ -38,6 +44,109 @@ struct BackupMeta {
     workspace_name: String,
     schema_version: i64,
     created_at: i64,
+    attachment_count: i64,
+    missing_attachments: Vec<String>,
+}
+
+/// 备份附件目录路径：与备份数据库同目录、同名前缀的 `<stem>.attachments` 目录。
+pub fn backup_attachments_dir(backup_db_path: &Path) -> PathBuf {
+    let stem = backup_db_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "backup".to_string());
+    let parent = backup_db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{stem}.attachments"))
+}
+
+/// 递归复制目录（跳过暂存目录 `.tmp`）。目标目录不存在时自动创建。
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        if name == ".tmp" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if file_type.is_dir() {
+            copy_dir_all(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// 从数据库快照中读取附件元数据，将工作空间中存在的附件物理文件复制到备份包。
+/// 快照与物理文件不一致（文件缺失）时跳过缺失文件，不使整个备份失败。
+fn copy_backup_attachments(
+    db_snapshot_path: &Path,
+    final_db_path: &Path,
+    workspace_dir: Option<&Path>,
+) -> AppResult<()> {
+    let final_att_dir = backup_attachments_dir(final_db_path);
+    let final_stem = final_db_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "backup".to_string());
+    let parent = final_db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_att_dir = parent.join(format!(".{final_stem}.attachments.tmp"));
+    if tmp_att_dir.exists() {
+        let _ = std::fs::remove_dir_all(&tmp_att_dir);
+    }
+    let Some(workspace_dir) = workspace_dir else {
+        return Ok(());
+    };
+    let rows = {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_snapshot_path, flags)
+            .map_err(|e| AppError::BackupInvalid(format!("无法读取备份快照：{e}")))?;
+        attachment_repository::list_all(&conn).unwrap_or_default()
+    };
+    if rows.is_empty() {
+        if final_att_dir.exists() {
+            let _ = std::fs::remove_dir_all(&final_att_dir);
+        }
+        return Ok(());
+    }
+    let mut copied = 0usize;
+    for attachment in &rows {
+        let Ok(src) = resolve_attachment_path(workspace_dir, &attachment.relative_path) else {
+            continue;
+        };
+        if !src.is_file() {
+            continue;
+        }
+        // 备份目录内不重复 `attachments/` 前缀，直接按分桶相对路径存放。
+        let prefix = format!("{ATTACHMENTS_DIR}/");
+        let inner = attachment
+            .relative_path
+            .strip_prefix(&prefix)
+            .unwrap_or(&attachment.relative_path);
+        let dst = tmp_att_dir.join(inner);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&src, &dst)?;
+        copied += 1;
+    }
+    if copied > 0 {
+        if final_att_dir.exists() {
+            let _ = std::fs::remove_dir_all(&final_att_dir);
+        }
+        std::fs::rename(&tmp_att_dir, &final_att_dir)?;
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp_att_dir);
+    }
+    Ok(())
 }
 
 /// 将名称转换为安全的文件名片段。
@@ -149,11 +258,52 @@ fn validate_backup(path: &Path) -> AppResult<BackupMeta> {
         )));
     }
 
+    // 6. 附件完整性：元数据与备份包附件目录中的物理文件比对
+    let has_attachments_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'attachments'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let mut attachment_count = 0i64;
+    let mut missing_attachments: Vec<String> = Vec::new();
+    if has_attachments_table > 0 {
+        let att_dir = backup_attachments_dir(path);
+        let mut stmt = conn
+            .prepare("SELECT original_name, relative_path FROM attachments ORDER BY created_at ASC, rowid ASC")
+            .map_err(|e| AppError::BackupInvalid(format!("无法读取附件记录：{e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| AppError::BackupInvalid(format!("无法读取附件记录：{e}")))?;
+        for row in rows {
+            let (original_name, relative_path) = row
+                .map_err(|e| AppError::BackupInvalid(format!("无法读取附件记录：{e}")))?;
+            attachment_count += 1;
+            let prefix = format!("{ATTACHMENTS_DIR}/");
+            let inner = relative_path
+                .strip_prefix(&prefix)
+                .unwrap_or(&relative_path);
+            let safe_rel = !relative_path.contains("..")
+                && !relative_path.starts_with('/')
+                && !relative_path.starts_with('\\')
+                && !relative_path.contains(':');
+            let file_ok = safe_rel && att_dir.join(inner).is_file();
+            if !file_ok {
+                missing_attachments.push(original_name);
+            }
+        }
+    }
+
     Ok(BackupMeta {
         workspace_id,
         workspace_name,
         schema_version,
         created_at,
+        attachment_count,
+        missing_attachments,
     })
 }
 
@@ -203,6 +353,13 @@ impl BackupService {
                 let _ = std::fs::remove_file(&tmp_path);
             }
             db.with_conn(|conn| backup_connection_to(conn, &tmp_path))?;
+            let workspace_dir = workspace_dir_of(&db);
+            if let Err(err) =
+                copy_backup_attachments(&tmp_path, &final_path, workspace_dir.as_deref())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
             std::fs::rename(&tmp_path, &final_path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
                 AppError::Io(e)
@@ -224,14 +381,39 @@ impl BackupService {
     pub fn verify_backup(&self, backup_path: &str) -> AppResult<BackupVerification> {
         let path = PathBuf::from(backup_path.trim());
         match validate_backup(&path) {
-            Ok(meta) => Ok(BackupVerification {
-                valid: true,
-                message: "备份文件有效，可以用于恢复".to_string(),
-                workspace_id: Some(meta.workspace_id),
-                workspace_name: Some(meta.workspace_name),
-                schema_version: Some(meta.schema_version),
-                created_at: Some(meta.created_at),
-            }),
+            Ok(meta) => {
+                let message = if meta.missing_attachments.is_empty() {
+                    "备份文件有效，可以用于恢复".to_string()
+                } else {
+                    let preview = meta
+                        .missing_attachments
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let suffix = if meta.missing_attachments.len() > 5 {
+                        " 等"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "备份文件有效，但缺少 {} 个附件文件（{}），恢复后这些附件将显示为缺失，不影响其他数据",
+                        meta.missing_attachments.len(),
+                        format_args!("{preview}{suffix}")
+                    )
+                };
+                Ok(BackupVerification {
+                    valid: true,
+                    message,
+                    workspace_id: Some(meta.workspace_id),
+                    workspace_name: Some(meta.workspace_name),
+                    schema_version: Some(meta.schema_version),
+                    created_at: Some(meta.created_at),
+                    attachment_count: meta.attachment_count,
+                    missing_attachments: meta.missing_attachments,
+                })
+            }
             Err(err) => Ok(BackupVerification {
                 valid: false,
                 message: err.to_string(),
@@ -239,6 +421,8 @@ impl BackupService {
                 workspace_name: None,
                 schema_version: None,
                 created_at: None,
+                attachment_count: 0,
+                missing_attachments: Vec::new(),
             }),
         }
     }
@@ -319,13 +503,19 @@ impl BackupService {
         // 恢复前确保原工作空间连接关闭。
         let _ = self.workspaces.close_workspace(&meta.workspace_id);
 
-        // 目标已有数据库时，先为其创建一份保护性备份。
+        // 目标已有数据库 / 附件目录时，先为其创建一份保护性备份。
+        let pre_stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
         if target_db.exists() {
-            let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let pre_backup = canonical_dest.join(format!("pre_restore_backup_{stamp}.db"));
+            let pre_backup = canonical_dest.join(format!("pre_restore_backup_{pre_stamp}.db"));
             let src = Connection::open(&target_db)?;
             backup_connection_to(&src, &pre_backup)?;
             drop(src);
+        }
+        let target_att_dir = canonical_dest.join(ATTACHMENTS_DIR);
+        if target_att_dir.exists() {
+            let pre_att_backup =
+                canonical_dest.join(format!("pre_restore_backup_{pre_stamp}_attachments"));
+            copy_dir_all(&target_att_dir, &pre_att_backup)?;
         }
         // 清理旧的 WAL / SHM 文件，避免与新数据库文件不匹配。
         for suffix in ["-wal", "-shm"] {
@@ -367,6 +557,15 @@ impl BackupService {
         if let Err(err) = restore_result {
             let _ = std::fs::remove_file(&target_db);
             return Err(err);
+        }
+
+        // 恢复附件目录：先移除目标当前附件（已保留 pre-restore 副本），再复制备份包附件。
+        if target_att_dir.exists() {
+            std::fs::remove_dir_all(&target_att_dir)?;
+        }
+        let backup_att_dir = backup_attachments_dir(&backup_file);
+        if backup_att_dir.is_dir() {
+            copy_dir_all(&backup_att_dir, &target_att_dir)?;
         }
 
         write_manifest(

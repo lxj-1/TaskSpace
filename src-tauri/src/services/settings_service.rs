@@ -85,6 +85,60 @@ impl Default for GlobalShortcutSettings {
     }
 }
 
+/// 待办列表展示模式：紧凑 / 两级（默认）/ 详细。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskListDisplayMode {
+    Compact,
+    TwoLevel,
+    Detailed,
+}
+
+impl Default for TaskListDisplayMode {
+    fn default() -> Self {
+        TaskListDisplayMode::TwoLevel
+    }
+}
+
+fn deserialize_display_mode<'de, D>(deserializer: D) -> Result<TaskListDisplayMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(match raw.as_deref() {
+        Some("compact") => TaskListDisplayMode::Compact,
+        Some("detailed") => TaskListDisplayMode::Detailed,
+        _ => TaskListDisplayMode::TwoLevel,
+    })
+}
+
+/// 待办相关用户偏好（V1.3）：创建任务是否强制选择事项、列表展示模式。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSettings {
+    #[serde(default)]
+    pub require_task_group: bool,
+    #[serde(default, deserialize_with = "deserialize_display_mode")]
+    pub task_list_display_mode: TaskListDisplayMode,
+}
+
+impl Default for TaskSettings {
+    fn default() -> Self {
+        Self {
+            require_task_group: false,
+            task_list_display_mode: TaskListDisplayMode::TwoLevel,
+        }
+    }
+}
+
+/// 更新待办相关设置输入。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTaskSettingsInput {
+    pub require_task_group: bool,
+    pub task_list_display_mode: TaskListDisplayMode,
+}
+
 /// 更新全局快捷键设置输入。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +166,9 @@ pub struct AppSettings {
     /// 最近一次使用的工作空间 ID（供全局快速添加解析默认目标）。
     #[serde(default)]
     pub last_workspace_id: Option<String>,
+    /// 待办相关偏好（V1.3 新增；旧配置缺失时使用默认值）。
+    #[serde(default)]
+    pub task_settings: TaskSettings,
 }
 
 impl Default for AppSettings {
@@ -121,6 +178,7 @@ impl Default for AppSettings {
             appearance: AppearanceSettings::default(),
             global_shortcut: GlobalShortcutSettings::default(),
             last_workspace_id: None,
+            task_settings: TaskSettings::default(),
         }
     }
 }
@@ -172,6 +230,7 @@ fn validate_loaded(settings: &AppSettings) -> Option<AppSettings> {
             shortcut,
         },
         last_workspace_id,
+        task_settings: settings.task_settings.clone(),
     })
 }
 
@@ -248,6 +307,19 @@ impl SettingsService {
         settings.global_shortcut = GlobalShortcutSettings {
             enabled: input.enabled,
             shortcut,
+        };
+        write_json_atomic(&self.path, &settings)?;
+        Ok(settings)
+    }
+
+    /// 校验并持久化待办相关设置（列表展示模式、是否强制事项）。
+    pub fn update_task_settings(&self, input: UpdateTaskSettingsInput) -> AppResult<AppSettings> {
+        let _guard = self.lock();
+        let mut settings = load_settings(&self.path);
+        settings.version = SETTINGS_VERSION;
+        settings.task_settings = TaskSettings {
+            require_task_group: input.require_task_group,
+            task_list_display_mode: input.task_list_display_mode,
         };
         write_json_atomic(&self.path, &settings)?;
         Ok(settings)

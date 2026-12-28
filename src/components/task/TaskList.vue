@@ -7,7 +7,7 @@ import TaskItem from "./TaskItem.vue";
 withDefaults(
   defineProps<{
     tasks: TaskSummary[];
-    variant?: "pending" | "history";
+    variant?: "pending" | "history" | "terminated";
     loading?: boolean;
     emptyIcon?: string;
     emptyTitle?: string;

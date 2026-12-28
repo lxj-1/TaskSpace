@@ -34,6 +34,16 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "task_lifecycle",
         sql: include_str!("../../migrations/0004_task_lifecycle.sql"),
     },
+    Migration {
+        version: 5,
+        name: "v13_groups_actions_attachments",
+        sql: include_str!("../../migrations/0005_v13_groups_actions_attachments.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "v131_related_task_groups",
+        sql: include_str!("../../migrations/0006_v131_related_task_groups.sql"),
+    },
 ];
 
 pub fn latest_version() -> i64 {
@@ -345,6 +355,69 @@ mod tests {
             .execute(
                 "INSERT INTO task_relations (id, source_task_id, target_task_id, relation_type, note, created_at)
                  VALUES ('rel5', 'hold1', 'missing', 'DERIVED_FROM', '', 2)",
+                [],
+            )
+            .is_err());
+
+        // V1.3（v5）：旧任务保留并新增默认列，任务关系支持 FOLLOWS，新表已创建
+        let (group_id, current_action): (Option<String>, String) = conn
+            .query_row(
+                "SELECT group_id, current_action FROM tasks WHERE id = 'todo1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(group_id.is_none());
+        assert_eq!(current_action, "");
+        conn.execute(
+            "INSERT INTO task_relations (id, source_task_id, target_task_id, relation_type, note, created_at)
+             VALUES ('rel_follow', 'hold1', 'todo1', 'FOLLOWS', '', 3)",
+            [],
+        )
+        .unwrap();
+        for table in [
+            "task_groups",
+            "task_group_events",
+            "attachments",
+            "attachment_cleanup",
+            "related_task_requests",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "缺少表 {table}");
+        }
+
+        // V1.3.1（v6）：事项新增 is_unnamed（历史事项默认视为已命名），幂等请求表存在
+        conn.execute(
+            "INSERT INTO task_groups (id, name, description, created_at, updated_at)
+             VALUES ('g_legacy', '历史事项', '', 1, 1)",
+            [],
+        )
+        .unwrap();
+        let is_unnamed: i64 = conn
+            .query_row(
+                "SELECT is_unnamed FROM task_groups WHERE id = 'g_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_unnamed, 0);
+        conn.execute(
+            "INSERT INTO related_task_requests (request_key, task_id, created_at)
+             VALUES ('k1', 'todo1', 1)",
+            [],
+        )
+        .unwrap();
+        // 外键约束：请求指向不存在的任务被拒绝
+        assert!(conn
+            .execute(
+                "INSERT INTO related_task_requests (request_key, task_id, created_at)
+                 VALUES ('k2', 'missing', 1)",
                 [],
             )
             .is_err());

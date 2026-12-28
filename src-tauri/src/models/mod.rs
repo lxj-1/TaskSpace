@@ -1,4 +1,6 @@
+pub mod attachment;
 pub mod calendar;
+pub mod group;
 pub mod note;
 pub mod reminder;
 pub mod step;

@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import { errorMessage } from "@/services/apiError";
+import { groupApi } from "@/services/groupApi";
 import { quickAddApi } from "@/services/quickAddApi";
 import { settingsApi } from "@/services/settingsApi";
 import { taskApi } from "@/services/taskApi";
 import { workspaceApi } from "@/services/workspaceApi";
-import type { QuickAddWorkspace } from "@/types/quickAdd";
+import type { QuickAddGroup, QuickAddWorkspace } from "@/types/quickAdd";
 import { fromDateTimeLocal } from "@/utils/format";
+import { groupDisplayName } from "@/utils/group";
 
 const titleInput = ref<HTMLInputElement | null>(null);
 const title = ref("");
@@ -17,6 +19,10 @@ const workspaceId = ref("");
 const workspaces = ref<QuickAddWorkspace[]>([]);
 const loadingContext = ref(true);
 const contextError = ref("");
+const requireTaskGroup = ref(false);
+const groups = ref<QuickAddGroup[]>([]);
+const groupId = ref("");
+const currentAction = ref("");
 
 const showAdvanced = ref(false);
 const description = ref("");
@@ -39,10 +45,42 @@ function resetForm(): void {
   priority.value = 0;
   scheduledDate.value = "";
   dueInput.value = "";
+  currentAction.value = "";
+  groupId.value = "";
   showAdvanced.value = false;
   error.value = "";
   notice.value = "";
 }
+
+async function refreshGroupsForWorkspace(id: string): Promise<void> {
+  if (!id) {
+    groups.value = [];
+    groupId.value = "";
+    return;
+  }
+  try {
+    await workspaceApi.open(id);
+    const list = await groupApi.list(id);
+    if (workspaceId.value !== id) return;
+    groups.value = list.map((g) => ({
+      id: g.id,
+      name: g.name,
+      isUnnamed: g.isUnnamed,
+    }));
+    if (!groups.value.some((g) => g.id === groupId.value)) groupId.value = "";
+  } catch {
+    if (workspaceId.value === id) {
+      groups.value = [];
+      groupId.value = "";
+    }
+  }
+}
+
+watch(workspaceId, (id, oldId) => {
+  if (oldId && id && id !== oldId) {
+    void refreshGroupsForWorkspace(id);
+  }
+});
 
 function focusTitle(): void {
   void nextTick(() => {
@@ -59,14 +97,21 @@ async function loadContext(): Promise<void> {
   try {
     const ctx = await quickAddApi.context();
     workspaces.value = ctx.workspaces;
+    requireTaskGroup.value = ctx.requireTaskGroup;
     // 保留用户已选择且仍可用的工作空间，否则使用后端解析结果
     if (!ctx.workspaces.some((w) => w.id === workspaceId.value)) {
       workspaceId.value = ctx.workspaceId ?? "";
+      groups.value = ctx.groups;
+      if (!groups.value.some((g) => g.id === groupId.value)) groupId.value = "";
+    } else {
+      await refreshGroupsForWorkspace(workspaceId.value);
     }
   } catch (err) {
     contextError.value = errorMessage(err);
     workspaces.value = [];
     workspaceId.value = "";
+    groups.value = [];
+    requireTaskGroup.value = false;
   } finally {
     loadingContext.value = false;
     focusTitle();
@@ -101,6 +146,12 @@ async function submit(): Promise<void> {
     error.value = "计划日期格式无效";
     return;
   }
+  if (requireTaskGroup.value && !groupId.value) {
+    error.value = groups.value.length
+      ? "请选择所属事项（当前设置要求创建任务必须选择事项）"
+      : "当前工作空间还没有事项，请先在主窗口创建事项后再创建任务";
+    return;
+  }
   error.value = "";
   submitting.value = true;
   try {
@@ -113,6 +164,8 @@ async function submit(): Promise<void> {
       priority: priority.value === 1 ? 1 : 0,
       scheduledDate: scheduledDate.value || undefined,
       dueAt,
+      groupId: groupId.value || null,
+      currentAction: currentAction.value.trim() || undefined,
     });
     // 记录本次使用的工作空间，供下次全局快速添加优先解析
     void settingsApi.setLastWorkspace(workspaceId.value).catch(() => {});
@@ -270,6 +323,36 @@ onBeforeUnmount(() => {
           @keydown.enter.prevent="submit"
         />
 
+        <div
+          v-if="requireTaskGroup || groups.length"
+          class="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-surface-raised px-2.5 py-1.5"
+        >
+          <label
+            class="shrink-0 text-[11px] text-slate-500"
+            for="quick-group"
+          >
+            所属事项{{ requireTaskGroup ? " *" : "" }}
+          </label>
+          <select
+            id="quick-group"
+            v-model="groupId"
+            class="input min-w-0 flex-1 !py-1 !text-xs"
+          >
+            <option value="">
+              {{ requireTaskGroup ? "请选择事项" : "不归入事项（可选）" }}
+            </option>
+            <option v-for="g in groups" :key="g.id" :value="g.id">
+              {{ groupDisplayName(g) }}
+            </option>
+          </select>
+          <span
+            v-if="requireTaskGroup && !groups.length"
+            class="text-[11px] text-amber-700"
+          >
+            还没有事项，请先在主窗口创建
+          </span>
+        </div>
+
         <div class="flex items-center justify-between gap-2">
           <button
             class="btn-ghost !px-2 !py-1 !text-[11px]"
@@ -292,6 +375,18 @@ onBeforeUnmount(() => {
           v-if="showAdvanced"
           class="space-y-2 rounded-xl border border-slate-200 bg-surface-raised p-2.5"
         >
+          <div>
+            <label class="label !mb-1 !text-[11px]" for="quick-action">当前行动（可选）</label>
+            <input
+              id="quick-action"
+              v-model="currentAction"
+              class="input py-1.5 text-xs"
+              type="text"
+              maxlength="500"
+              placeholder="当前最应该执行的具体行动"
+              autocomplete="off"
+            />
+          </div>
           <div>
             <label class="label !mb-1 !text-[11px]" for="quick-description">任务描述</label>
             <textarea

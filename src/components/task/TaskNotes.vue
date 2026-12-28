@@ -1,13 +1,27 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
 
 import AppIcon from "@/components/common/AppIcon.vue";
+import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
+import Modal from "@/components/common/Modal.vue";
+import { errorMessage } from "@/services/apiError";
+import { taskApi } from "@/services/taskApi";
 import { taskStore } from "@/stores/task";
-import type { TaskNote } from "@/types/task";
+import { uiStore } from "@/stores/ui";
+import { workspaceStore } from "@/stores/workspace";
+import type { Attachment, TaskNote } from "@/types/task";
 import { formatDateTime } from "@/utils/format";
+import AttachmentItem from "./AttachmentItem.vue";
 
 const notes = computed<TaskNote[]>(() => taskStore.state.detail?.notes ?? []);
 const taskId = computed(() => taskStore.state.detail?.task.id ?? null);
+const allAttachments = computed<Attachment[]>(
+  () => taskStore.state.detail?.attachments ?? [],
+);
+const wsId = computed(() => workspaceStore.state.activeId);
 
 const newContent = ref("");
 const addError = ref("");
@@ -18,11 +32,31 @@ const editContent = ref("");
 const editError = ref("");
 const savingEdit = ref(false);
 
+const uploadingNoteId = ref<string | null>(null);
+const dragNoteId = ref<string | null>(null);
+const dragActive = ref(false);
+let unlistenDrag: UnlistenFn | null = null;
+
+const previewOpen = ref(false);
+const previewLoading = ref(false);
+const previewData = ref<{ src: string; name: string } | null>(null);
+
+const removeTarget = ref<Attachment | null>(null);
+const removing = ref(false);
+
 watch(taskId, () => {
   newContent.value = "";
   addError.value = "";
   editingId.value = null;
+  uploadingNoteId.value = null;
+  previewOpen.value = false;
+  previewData.value = null;
+  removeTarget.value = null;
 });
+
+function noteAttachments(noteId: string): Attachment[] {
+  return allAttachments.value.filter((a) => a.noteId === noteId);
+}
 
 async function addNote() {
   const content = newContent.value.trim();
@@ -67,6 +101,97 @@ async function removeNote(note: TaskNote) {
   await taskStore.deleteNote(note.id);
   if (editingId.value === note.id) editingId.value = null;
 }
+
+async function uploadToNote(noteId: string, paths: string[]) {
+  if (!paths.length || uploadingNoteId.value) return;
+  uploadingNoteId.value = noteId;
+  try {
+    await taskStore.addAttachments(noteId, paths);
+  } catch (err) {
+    uiStore.toast.error(errorMessage(err));
+  } finally {
+    uploadingNoteId.value = null;
+  }
+}
+
+async function pickAttachments(note: TaskNote) {
+  if (uploadingNoteId.value) return;
+  try {
+    const selected = await open({
+      title: "选择附件",
+      multiple: true,
+    });
+    if (!selected) return;
+    const paths = Array.isArray(selected) ? selected : [selected];
+    if (!paths.length) return;
+    await uploadToNote(note.id, paths);
+  } catch (err) {
+    uiStore.toast.error(errorMessage(err));
+  }
+}
+
+/** 根据拖放位置（物理像素）找到鼠标下方的过程记录卡片 */
+function noteAtPosition(position: { x: number; y: number }): string | null {
+  const scale = window.devicePixelRatio || 1;
+  const el = document
+    .elementFromPoint(position.x / scale, position.y / scale)
+    ?.closest("[data-note-drop-id]");
+  return el?.getAttribute("data-note-drop-id") ?? null;
+}
+
+onMounted(async () => {
+  try {
+    unlistenDrag = await getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") {
+        dragActive.value = true;
+        dragNoteId.value = noteAtPosition(payload.position);
+      } else if (payload.type === "drop") {
+        const targetId = noteAtPosition(payload.position);
+        dragActive.value = false;
+        dragNoteId.value = null;
+        if (payload.paths.length) {
+          // 未精确命中卡片时，仅有一条记录则默认添加到该记录
+          const fallback = notes.value.length === 1 ? notes.value[0].id : null;
+          const noteId = targetId ?? fallback;
+          if (noteId) void uploadToNote(noteId, payload.paths);
+        }
+      } else {
+        dragActive.value = false;
+        dragNoteId.value = null;
+      }
+    });
+  } catch {
+    // 拖放事件不可用时仍可通过「添加附件」按钮选择文件
+  }
+});
+
+onBeforeUnmount(() => {
+  unlistenDrag?.();
+});
+
+async function openPreview(att: Attachment) {
+  if (!wsId.value || previewLoading.value) return;
+  previewLoading.value = true;
+  try {
+    const result = await taskApi.previewAttachment(wsId.value, att.id);
+    previewData.value = { src: result.dataUrl, name: att.originalName };
+    previewOpen.value = true;
+  } catch (err) {
+    uiStore.toast.error(errorMessage(err));
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+async function confirmRemoveAttachment() {
+  const target = removeTarget.value;
+  if (!target || removing.value) return;
+  removing.value = true;
+  const ok = await taskStore.deleteAttachment(target.id);
+  removing.value = false;
+  if (ok) removeTarget.value = null;
+}
 </script>
 
 <template>
@@ -78,14 +203,22 @@ async function removeNote(note: TaskNote) {
           {{ notes.length }}
         </span>
       </h3>
-      <span class="text-[11px] text-slate-400">按时间线排列</span>
+      <span class="text-[11px] text-slate-400">
+        {{ dragActive ? "拖放文件到一条记录即可添加附件" : "按时间线排列 · 支持图片与文件附件" }}
+      </span>
     </div>
 
     <div v-if="notes.length" class="mb-3 space-y-0">
       <div
         v-for="(note, index) in notes"
         :key="note.id"
-        class="group relative flex gap-2.5 pb-3"
+        class="group relative flex gap-2.5 rounded-lg pb-3 transition"
+        :class="
+          dragActive && dragNoteId === note.id
+            ? 'bg-accent-soft/60 ring-2 ring-accent/50'
+            : ''
+        "
+        :data-note-drop-id="note.id"
       >
         <!-- 时间线 -->
         <div class="flex w-3 shrink-0 flex-col items-center">
@@ -111,6 +244,15 @@ async function removeNote(note: TaskNote) {
               v-if="editingId !== note.id"
               class="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100"
             >
+              <button
+                class="btn-icon !h-6 !w-6"
+                type="button"
+                title="添加附件"
+                :disabled="uploadingNoteId === note.id"
+                @click="pickAttachments(note)"
+              >
+                <AppIcon name="paperclip" :size="13" />
+              </button>
               <button
                 class="btn-icon !h-6 !w-6"
                 type="button"
@@ -154,12 +296,35 @@ async function removeNote(note: TaskNote) {
           <p v-else class="whitespace-pre-wrap break-words text-sm leading-5 text-slate-700">
             {{ note.content }}
           </p>
+
+          <!-- 附件列表 -->
+          <div
+            v-if="noteAttachments(note.id).length"
+            class="mt-2 space-y-1"
+          >
+            <AttachmentItem
+              v-for="att in noteAttachments(note.id)"
+              :key="att.id"
+              :attachment="att"
+              @preview="openPreview"
+              @remove="removeTarget = att"
+            />
+          </div>
+          <button
+            class="mt-1.5 inline-flex items-center gap-1 text-[11px] text-slate-400 transition hover:text-accent-strong"
+            type="button"
+            :disabled="uploadingNoteId === note.id"
+            @click="pickAttachments(note)"
+          >
+            <AppIcon name="paperclip" :size="12" />
+            {{ uploadingNoteId === note.id ? "正在添加附件…" : "添加附件" }}
+          </button>
         </div>
       </div>
     </div>
 
     <p v-else class="mb-2 text-xs leading-5 text-slate-400">
-      还没有过程记录。执行中的关键动作、排查思路和阶段结论都可以记在这里。
+      还没有过程记录。执行中的关键动作、排查思路和阶段结论都可以记在这里；记录添加后可以附带图片或文件。
     </p>
 
     <div class="rounded-lg border border-slate-200 bg-surface-raised p-2">
@@ -184,5 +349,32 @@ async function removeNote(note: TaskNote) {
         </button>
       </div>
     </div>
+
+    <Modal
+      :open="previewOpen"
+      :title="previewData?.name ?? '图片预览'"
+      width="760px"
+      @close="previewOpen = false"
+    >
+      <div class="flex items-center justify-center rounded-lg bg-slate-100 p-2">
+        <img
+          v-if="previewData"
+          :src="previewData.src"
+          :alt="previewData.name"
+          class="max-h-[70vh] max-w-full rounded object-contain"
+        />
+      </div>
+    </Modal>
+
+    <ConfirmDialog
+      :open="removeTarget !== null"
+      title="删除附件"
+      :message="`确定删除附件「${removeTarget?.originalName ?? ''}」吗？\n删除后将同时移除工作空间内的附件文件，且无法恢复。`"
+      confirm-text="删除附件"
+      danger
+      :busy="removing"
+      @confirm="confirmRemoveAttachment"
+      @cancel="removeTarget = null"
+    />
   </section>
 </template>

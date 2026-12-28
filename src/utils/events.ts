@@ -12,7 +12,15 @@ const EVENT_LABELS: Record<string, string> = {
   TASK_DESCRIPTION_CHANGED: "修改基础说明",
   TASK_RELATION_CREATED: "建立任务关系",
   TASK_DERIVED_CREATED: "创建衍生任务",
+  TASK_FOLLOW_UP_CREATED: "创建后续任务",
   TASK_SUPERSEDED: "被新任务替代",
+  TASK_CURRENT_ACTION_CHANGED: "修改当前行动",
+  TASK_GROUP_CHANGED: "变更所属事项",
+  GROUP_CREATED: "创建事项",
+  GROUP_UPDATED: "更新事项",
+  GROUP_DELETED: "删除事项",
+  ATTACHMENT_ADDED: "添加附件",
+  ATTACHMENT_DELETED: "删除附件",
   DUE_DATE_CHANGED: "修改截止时间",
   TASK_SCHEDULED: "安排计划日期",
   TASK_SCHEDULE_CHANGED: "修改计划日期",
@@ -75,6 +83,15 @@ function relationSummary(p: Record<string, unknown>): string {
         : title
           ? `替代了「${title}」`
           : "替代原任务";
+  } else if (type === "FOLLOWS") {
+    text =
+      role === "target"
+        ? title
+          ? `新增后续任务「${title}」`
+          : "新增后续任务"
+        : title
+          ? `承接自「${title}」`
+          : "承接自原任务";
   } else if (title) {
     text = `关联任务「${title}」`;
   }
@@ -117,6 +134,78 @@ export function eventDetail(event: TaskEvent): string {
     case "TASK_RELATION_CREATED":
     case "TASK_DERIVED_CREATED":
       return relationSummary(p);
+    case "TASK_FOLLOW_UP_CREATED": {
+      const title = str(p.follow_up_title) || str(p.related_title);
+      const note = str(p.note);
+      return `${title ? `新增后续任务「${title}」` : "新增后续任务"}${note ? `（${note}）` : ""}`;
+    }
+    case "TASK_CURRENT_ACTION_CHANGED": {
+      const from = str(p.old_current_action);
+      const to = str(p.new_current_action);
+      if (!from && to) return `设置为「${to}」`;
+      if (from && !to) return `清空（原：「${from}」）`;
+      return `「${from}」 → 「${to}」`;
+    }
+    case "TASK_GROUP_CHANGED": {
+      const oldName = str(p.old_group_name);
+      const newName = str(p.new_group_name);
+      const oldId = str(p.old_group_id);
+      const newId = str(p.new_group_id);
+      if (p.reason === "group_deleted") {
+        if (oldName) return `事项「${oldName}」已删除，任务变为未归类`;
+        if (oldId) return "未命名事项已删除，任务变为未归类";
+        return "事项已删除，任务变为未归类";
+      }
+      if (!oldId && newId && !newName) return "加入未命名事项";
+      if (oldId && !newId) return oldName ? `移出事项「${oldName}」` : "移出未命名事项";
+      if (oldId && newId && !newName) {
+        return oldName ? `「${oldName}」 → 「未命名事项」` : "";
+      }
+      if (!oldName && newName) return `加入事项「${newName}」`;
+      if (oldName && !newName && newId) return `「${oldName}」 → 「未命名事项」`;
+      if (oldName && newName) return `「${oldName}」 → 「${newName}」`;
+      if (!oldId && newId) return "加入未命名事项";
+      return "";
+    }
+    case "GROUP_CREATED":
+      if (p.is_unnamed === true || p.auto_created === true) {
+        return str(p.name) ? `「${str(p.name)}」` : "自动创建未命名事项";
+      }
+      return str(p.name) ? `「${str(p.name)}」` : "";
+    case "GROUP_UPDATED": {
+      const changed = Array.isArray(p.changed) ? (p.changed as string[]) : [];
+      const parts: string[] = [];
+      const oldName = str(p.old_name);
+      const newName = str(p.new_name);
+      if (p.was_unnamed === true && newName) {
+        parts.push(`为未命名事项设置名称「${newName}」`);
+      } else if (oldName || newName) {
+        parts.push(
+          `名称：「${oldName || "未命名事项"}」→「${newName || "未命名事项"}」`,
+        );
+      }
+      if (changed.includes("description")) parts.push("描述已更新");
+      if (
+        !changed.includes("name") &&
+        newName &&
+        p.was_unnamed !== true
+      ) {
+        parts.push(`名称改为「${newName}」`);
+      }
+      return parts.join(" · ");
+    }
+    case "GROUP_DELETED": {
+      const name = str(p.name);
+      const released = typeof p.released_task_count === "number" ? p.released_task_count : 0;
+      const label = name ? `「${name}」` : "未命名事项";
+      return `${label}已删除${released ? `，${released} 个任务变为未归类` : ""}`;
+    }
+    case "ATTACHMENT_ADDED":
+      return `${str(p.original_name)}${typeof p.file_size === "number" ? `（${Math.max(1, Math.round(p.file_size / 1024))} KB）` : ""}`;
+    case "ATTACHMENT_DELETED": {
+      const name = str(p.original_name);
+      return `${name}${p.reason === "note_deleted" ? "（随过程记录删除）" : ""}`;
+    }
     case "TASK_SUPERSEDED": {
       const title = str(p.superseded_by_title);
       const reason = str(p.reason);

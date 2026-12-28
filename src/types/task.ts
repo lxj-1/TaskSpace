@@ -25,6 +25,10 @@ export interface Task {
   statusReason: string;
   /** 进入当前状态的时间（UTC 毫秒） */
   statusChangedAt: number | null;
+  /** 所属事项 ID（未归类为 null） */
+  groupId: string | null;
+  /** 当前行动（可为空字符串） */
+  currentAction: string;
 }
 
 export interface TaskSummary {
@@ -45,6 +49,8 @@ export interface TaskSummary {
   scheduledDate: string | null;
   statusReason: string;
   statusChangedAt: number | null;
+  groupId: string | null;
+  currentAction: string;
 }
 
 export interface TaskNote {
@@ -87,7 +93,7 @@ export interface TaskEvent {
   createdAt: number;
 }
 
-export type RelationType = "DERIVED_FROM" | "SUPERSEDES";
+export type RelationType = "DERIVED_FROM" | "SUPERSEDES" | "FOLLOWS";
 export type RelationRole = "source" | "target";
 
 /** 任务关系视图：包含关联任务的标题与状态快照 */
@@ -108,14 +114,44 @@ export interface TaskRelationView {
   relatedDeletedAt: number | null;
 }
 
+/** 过程记录附件元数据 */
+export interface Attachment {
+  id: string;
+  noteId: string;
+  originalName: string;
+  storedName: string;
+  /** 工作空间内相对路径（attachments/...） */
+  relativePath: string;
+  mimeType: string;
+  fileSize: number;
+  sha256: string;
+  createdAt: number;
+  /** 物理文件当前是否存在（读取时实时检测） */
+  fileExists: boolean;
+}
+
+export interface AttachmentPreview {
+  id: string;
+  mimeType: string;
+  /** base64 data URL，仅图片附件支持 */
+  dataUrl: string;
+}
+
+export interface AttachmentCheckResult {
+  total: number;
+  missing: Attachment[];
+  corrupted: Attachment[];
+}
+
 export interface TaskDetail {
   task: Task;
   steps: TaskStep[];
   notes: TaskNote[];
   reminder: Reminder | null;
   events: TaskEvent[];
-  /** 与当前任务相关的衍生 / 替代关系 */
+  /** 与当前任务相关的衍生 / 替代 / 后续关系 */
   relations?: TaskRelationView[];
+  attachments?: Attachment[];
 }
 
 export interface CreateTaskInput {
@@ -128,6 +164,8 @@ export interface CreateTaskInput {
   templateId?: string | null;
   completedStepIds?: string[];
   scheduledDate?: string | null;
+  groupId?: string | null;
+  currentAction?: string | null;
 }
 
 export interface UpdateTaskInput {
@@ -141,6 +179,10 @@ export interface UpdateTaskInput {
   completionNote?: string;
   /** 省略表示不修改；null 表示取消计划日期 */
   scheduledDate?: string | null;
+  /** 省略表示不修改；null 表示移出事项 */
+  groupId?: string | null;
+  /** 省略表示不修改；空字符串表示清空 */
+  currentAction?: string;
 }
 
 export interface ScheduleBatchResult {
@@ -175,6 +217,12 @@ export interface CreateRelatedTaskInput {
   copyUnfinishedSteps?: boolean;
   /** 替代任务：原任务已有替代任务时是否确认继续 */
   confirmExistingSupersede?: boolean;
+  /** 所属事项：省略继承原任务（无事项则自动创建未命名事项）；null 不归入任何事项；字符串指定事项 */
+  groupId?: string | null;
+  /** 当前行动 */
+  currentAction?: string | null;
+  /** 本次创建的幂等键：重复提交同一键时返回已创建的任务，避免重复事项 / 任务 / 关系 */
+  requestId?: string;
 }
 
 export type SearchStatus =
@@ -206,4 +254,72 @@ export interface SearchResult {
   /** title / description / notes / completion_note / steps */
   matchedField: string;
   snippet: string;
+}
+
+
+// ---------------------------------------------------------------------------
+// V1.3 事项（Task Groups）
+// ---------------------------------------------------------------------------
+
+export interface TaskGroupSummary {
+  id: string;
+  /** 已命名事项为名称；未命名事项为空字符串，展示时使用 groupDisplayName() */
+  name: string;
+  /** 是否为尚未命名的事项（自动创建、等待后续命名） */
+  isUnnamed: boolean;
+  description: string;
+  createdAt: number;
+  updatedAt: number;
+  /** 成员任务总数（含所有状态） */
+  taskTotal: number;
+  taskPending: number;
+  taskCompleted: number;
+  /** 最近活动时间 */
+  lastActivityAt: number;
+}
+
+export interface GroupRelationEdge {
+  id: string;
+  sourceTaskId: string;
+  sourceTitle: string;
+  sourceStatus: number;
+  targetTaskId: string;
+  targetTitle: string;
+  targetStatus: number;
+  relationType: RelationType | string;
+  note: string;
+  createdAt: number;
+}
+
+export interface TaskGroupDetail {
+  group: TaskGroupSummary;
+  tasks: TaskSummary[];
+  /** 两个端点都属于当前事项的关系 */
+  relations: GroupRelationEdge[];
+  /** 仅一个端点属于当前事项的关系 */
+  externalRelations: GroupRelationEdge[];
+}
+
+export interface TimelineEntry {
+  id: string;
+  source: "task" | "group" | string;
+  eventType: string;
+  taskId: string | null;
+  taskTitle: string | null;
+  groupId: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CreateTaskGroupInput {
+  workspaceId: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface UpdateTaskGroupInput {
+  workspaceId: string;
+  id: string;
+  name?: string;
+  description?: string;
 }

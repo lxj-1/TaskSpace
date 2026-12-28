@@ -1,23 +1,29 @@
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, Transaction};
 use serde_json::{json, Value};
 
 use crate::database::repositories::{
-    event_repository, note_repository, relation_repository, reminder_repository, step_repository,
+    attachment_repository, event_repository, group_repository, note_repository,
+    relation_repository, reminder_repository, request_repository, step_repository,
     task_repository, template_repository,
 };
 use crate::database::WorkspaceDb;
 use crate::errors::{AppError, AppResult};
+use crate::models::group::TaskGroup;
 use crate::models::reminder::{Reminder, REMINDER_CANCELLED, REMINDER_PENDING};
 use crate::models::step::TaskStep;
 use crate::models::task::{
     status_label, CompleteTaskInput, CreateRelatedTaskInput, CreateTaskInput, ScheduleBatchResult,
     SetTaskStatusInput, Task, TaskDetail, TaskRelation, TaskSummary, UpdateTaskInput,
-    PRIORITY_HIGH, PRIORITY_NORMAL, RELATION_DERIVED_FROM, RELATION_SUPERSEDES, STATUS_CANCELLED,
-    STATUS_COMPLETED, STATUS_ON_HOLD, STATUS_PENDING, STATUS_SUPERSEDED, STATUS_TODO,
+    PRIORITY_HIGH, PRIORITY_NORMAL, RELATION_DERIVED_FROM, RELATION_FOLLOWS, RELATION_SUPERSEDES,
+    STATUS_CANCELLED, STATUS_COMPLETED, STATUS_ON_HOLD, STATUS_PENDING, STATUS_SUPERSEDED,
+    STATUS_TODO,
 };
+use crate::services::attachment_service::workspace_dir_of;
+use crate::services::group_service::{create_unnamed_group_in_tx, find_active_group};
 use crate::services::search_service;
 use crate::utils::{new_id, now_ms, optional_text, require_text, validate_date_str};
 
@@ -25,9 +31,15 @@ const MAX_TITLE: usize = 300;
 const MAX_DESCRIPTION: usize = 20_000;
 const MAX_NOTE: usize = 20_000;
 const MAX_STATUS_REASON: usize = 500;
+/// 当前行动最大长度（V1.3）。
+pub const MAX_CURRENT_ACTION: usize = 500;
 
-/// 读取任务详情（任务 + 步骤 + 说明 + 提醒 + 事件 + 关系）。
-pub(crate) fn load_task_detail(conn: &Connection, id: &str) -> AppResult<TaskDetail> {
+/// 读取任务详情（任务 + 步骤 + 说明 + 提醒 + 事件 + 关系 + 附件元数据）。
+pub(crate) fn load_task_detail(
+    conn: &Connection,
+    id: &str,
+    workspace_dir: Option<&Path>,
+) -> AppResult<TaskDetail> {
     let task = task_repository::find_by_id(conn, id)?
         .filter(|t| t.deleted_at.is_none())
         .ok_or(AppError::TaskNotFound)?;
@@ -36,6 +48,18 @@ pub(crate) fn load_task_detail(conn: &Connection, id: &str) -> AppResult<TaskDet
     let reminder = reminder_repository::find_by_task(conn, id)?;
     let events = event_repository::list_by_task(conn, id)?;
     let relations = relation_repository::list_views_for_task(conn, id)?;
+    let mut attachments = attachment_repository::list_by_task(conn, id)?;
+    for att in &mut attachments {
+        att.file_exists = match workspace_dir {
+            Some(dir) => crate::services::attachment_service::resolve_attachment_path(
+                dir,
+                &att.relative_path,
+            )
+            .map(|path| path.is_file())
+            .unwrap_or(false),
+            None => false,
+        };
+    }
     Ok(TaskDetail {
         task,
         steps,
@@ -43,6 +67,7 @@ pub(crate) fn load_task_detail(conn: &Connection, id: &str) -> AppResult<TaskDet
         reminder,
         events,
         relations,
+        attachments,
     })
 }
 
@@ -82,6 +107,163 @@ fn validate_optional_scheduled_date(value: Option<&str>) -> AppResult<Option<Str
         Some(date) => Ok(Some(validate_date_str(date)?)),
         None => Ok(None),
     }
+}
+
+/// 校验并规范化当前行动（可为空，去除首尾空白，最大 500 字符）。
+fn normalize_current_action(value: Option<&str>) -> AppResult<String> {
+    let trimmed = value.unwrap_or("").trim();
+    optional_text(trimmed, "当前行动", MAX_CURRENT_ACTION)
+}
+
+/// 规范化可选的所属事项 ID：空白视为未指定。
+fn normalize_group_id(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// 校验事项存在且未删除。
+fn validate_group_reference(conn: &Connection, group_id: &str) -> AppResult<TaskGroup> {
+    let trimmed = group_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("事项 ID 不能为空".into()));
+    }
+    find_active_group(conn, trimmed)
+}
+
+/// 读取事项名称（包含已删除事项，用于事件记录中的旧名称展示）。
+fn group_name_or_none(conn: &Connection, group_id: Option<&str>) -> AppResult<Option<String>> {
+    match group_id {
+        Some(id) => Ok(group_repository::find_by_id(conn, id)?.map(|g| g.name)),
+        None => Ok(None),
+    }
+}
+
+/// 关联任务（衍生 / 替代 / 后续）的所属事项归属（V1.3.1）。
+///
+/// - 显式 `null`（`Some(None)`）：明确不归入任何事项，不创建事项、不迁移原任务。
+/// - 显式字符串（`Some(Some(id))`）：指定事项，必须存在且未删除；不迁移原任务、不合并事项。
+/// - 省略（`None`）：
+///   - 原任务已有未删除事项：新任务继承该事项，原任务归属不变；
+///   - 原任务没有事项（或原事项已删除）：自动创建一个未命名事项，并将原任务与新任务同时归入该事项。
+///
+/// 自动归组只修改原任务的 `group_id`，不改变原任务状态，并在同一事务内记录 `TASK_GROUP_CHANGED`。
+fn resolve_related_group_in_tx(
+    tx: &Transaction<'_>,
+    requested: &Option<Option<String>>,
+    source: &mut Task,
+    operation_id: &str,
+    now: i64,
+) -> AppResult<Option<String>> {
+    match requested {
+        Some(None) => Ok(None),
+        Some(Some(raw)) => match normalize_group_id(Some(raw)) {
+            Some(id) => Ok(Some(validate_group_reference(tx, &id)?.id)),
+            None => Ok(None),
+        },
+        None => {
+            if let Some(id) = &source.group_id {
+                if let Ok(group) = find_active_group(tx, id) {
+                    return Ok(Some(group.id));
+                }
+            }
+            // 原任务没有有效事项：创建未命名事项 G，并将原任务归入 G。
+            let group = create_unnamed_group_in_tx(tx, operation_id, Some(&source.id), now)?;
+            let old_group_id = source.group_id.clone();
+            let old_group_name = group_name_or_none(tx, old_group_id.as_deref())?;
+            source.group_id = Some(group.id.clone());
+            source.updated_at = now;
+            task_repository::update(tx, source)?;
+            record_group_change_event(
+                tx,
+                &source.id,
+                &old_group_id,
+                &old_group_name,
+                &Some(group.id.clone()),
+                &Some(group.name.clone()),
+                now,
+                Some(operation_id),
+            )?;
+            Ok(Some(group.id))
+        }
+    }
+}
+
+/// 规范化关联任务创建幂等键：空白视为未提供。
+fn normalize_request_id(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
+/// 幂等重放：同一请求键已成功创建过任务时，直接返回该任务详情，不重复创建事项 / 任务 / 关系。
+fn replay_related_request_in_tx(
+    tx: &Transaction<'_>,
+    request_id: &Option<String>,
+    workspace_dir: Option<&Path>,
+) -> AppResult<Option<TaskDetail>> {
+    let Some(key) = request_id else {
+        return Ok(None);
+    };
+    match request_repository::find_task_id(tx, key)? {
+        Some(task_id) => Ok(Some(load_task_detail(tx, &task_id, workspace_dir)?)),
+        None => Ok(None),
+    }
+}
+
+/// 记录任务所属事项变化事件（在同一事务内调用）。
+/// `operation_id` 用于标记同一次业务操作产生的事件；无关联操作时为 `None`。
+#[allow(clippy::too_many_arguments)]
+fn record_group_change_event(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    old_group_id: &Option<String>,
+    old_group_name: &Option<String>,
+    new_group_id: &Option<String>,
+    new_group_name: &Option<String>,
+    now: i64,
+    operation_id: Option<&str>,
+) -> AppResult<()> {
+    let mut payload = json!({
+        "old_group_id": old_group_id,
+        "old_group_name": old_group_name,
+        "new_group_id": new_group_id,
+        "new_group_name": new_group_name,
+    });
+    if let Some(operation_id) = operation_id {
+        payload["operation_id"] = json!(operation_id);
+    }
+    event_repository::insert(
+        tx,
+        task_id,
+        "TASK_GROUP_CHANGED",
+        &payload,
+        now,
+    )?;
+    Ok(())
+}
+
+/// 记录当前行动变化事件（在同一事务内调用）。
+fn record_current_action_event(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    old_action: &str,
+    new_action: &str,
+    now: i64,
+) -> AppResult<()> {
+    event_repository::insert(
+        tx,
+        task_id,
+        "TASK_CURRENT_ACTION_CHANGED",
+        &json!({
+            "old_current_action": old_action,
+            "new_current_action": new_action,
+        }),
+        now,
+    )?;
+    Ok(())
 }
 
 /// 校验并规范化状态原因（简短文本，可为空）。
@@ -261,6 +443,17 @@ fn transition_status_in_tx(
     Ok(task)
 }
 
+/// 校验后的关联任务创建字段（衍生 / 替代 / 后续任务共用）。
+struct RelatedTaskFields {
+    title: String,
+    description: String,
+    priority: i64,
+    due_at: Option<i64>,
+    scheduled_date: Option<String>,
+    note: String,
+    current_action: String,
+}
+
 pub struct TaskService {
     db: Arc<WorkspaceDb>,
 }
@@ -289,6 +482,9 @@ impl TaskService {
             None => None,
         };
         let scheduled_date = validate_optional_scheduled_date(input.scheduled_date.as_deref())?;
+        let current_action = normalize_current_action(input.current_action.as_deref())?;
+        let requested_group_id = normalize_group_id(input.group_id.as_deref());
+        let workspace_dir = workspace_dir_of(&self.db);
 
         self.db.with_tx(|tx| {
             // 如果来自模板，先读取模板步骤（模板必须存在且未删除）。
@@ -300,6 +496,12 @@ impl TaskService {
                 }
                 None => Vec::new(),
             };
+
+            let group_id = match &requested_group_id {
+                Some(id) => Some(validate_group_reference(tx, id)?.id),
+                None => None,
+            };
+            let group_name = group_name_or_none(tx, group_id.as_deref())?;
 
             let task_id = new_id();
             let task = Task {
@@ -318,6 +520,8 @@ impl TaskService {
                 scheduled_date: scheduled_date.clone(),
                 status_reason: String::new(),
                 status_changed_at: None,
+                group_id: group_id.clone(),
+                current_action: current_action.clone(),
             };
             task_repository::insert(tx, &task)?;
 
@@ -366,20 +570,39 @@ impl TaskService {
                     "due_at": task.due_at,
                     "template_id": task.template_id,
                     "scheduled_date": task.scheduled_date,
+                    "group_id": task.group_id,
+                    "current_action": task.current_action,
                 }),
                 now,
             )?;
+            if group_id.is_some() {
+                record_group_change_event(
+                    tx,
+                    &task_id,
+                    &None,
+                    &None,
+                    &group_id,
+                    &group_name,
+                    now,
+                    None,
+                )?;
+            }
+            if !current_action.is_empty() {
+                record_current_action_event(tx, &task_id, "", &current_action, now)?;
+            }
             if scheduled_date.is_some() {
                 record_schedule_change(tx, &task_id, &None, &scheduled_date, now)?;
             }
 
             search_service::reindex_task(tx, &task_id)?;
-            load_task_detail(tx, &task_id)
+            load_task_detail(tx, &task_id, workspace_dir.as_deref())
         })
     }
 
     pub fn get_task(&self, id: &str) -> AppResult<TaskDetail> {
-        self.db.with_conn(|conn| load_task_detail(conn, id))
+        let workspace_dir = workspace_dir_of(&self.db);
+        self.db
+            .with_conn(|conn| load_task_detail(conn, id, workspace_dir.as_deref()))
     }
 
     /// 更新待办基础字段。可选字段未提供时不修改；`due_at: null` 表示清空截止时间。
@@ -387,6 +610,7 @@ impl TaskService {
     /// 标题、说明、截止时间的变化分别写入 TASK_TITLE_CHANGED / TASK_DESCRIPTION_CHANGED /
     /// DUE_DATE_CHANGED 事件；优先级与完成说明变化保留 TASK_UPDATED 事件。
     pub fn update_task(&self, input: UpdateTaskInput) -> AppResult<TaskDetail> {
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
             let mut task = find_active_task(tx, &input.id)?;
             let now = now_ms();
@@ -395,6 +619,13 @@ impl TaskService {
             let mut description_changed: Option<(String, String)> = None;
             let mut due_changed: Option<(Option<i64>, Option<i64>)> = None;
             let mut schedule_changed: Option<(Option<String>, Option<String>)> = None;
+            let mut group_changed: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = None;
+            let mut action_changed: Option<(String, String)> = None;
 
             if let Some(title) = &input.title {
                 let title = require_text(title, "标题", MAX_TITLE)?;
@@ -455,13 +686,45 @@ impl TaskService {
                 }
             }
 
+            if let Some(group_input) = &input.group_id {
+                let new_group_id = match group_input {
+                    Some(raw) => match normalize_group_id(Some(raw)) {
+                        Some(id) => Some(validate_group_reference(tx, &id)?.id),
+                        None => None,
+                    },
+                    None => None,
+                };
+                if new_group_id != task.group_id {
+                    let old_group_id = task.group_id.clone();
+                    let old_group_name = group_name_or_none(tx, old_group_id.as_deref())?;
+                    let new_group_name = group_name_or_none(tx, new_group_id.as_deref())?;
+                    task.group_id = new_group_id.clone();
+                    group_changed = Some((
+                        old_group_id,
+                        old_group_name,
+                        new_group_id,
+                        new_group_name,
+                    ));
+                }
+            }
+
+            if let Some(action_input) = &input.current_action {
+                let new_action = normalize_current_action(Some(action_input))?;
+                if new_action != task.current_action {
+                    let old_action = std::mem::replace(&mut task.current_action, new_action.clone());
+                    action_changed = Some((old_action, new_action));
+                }
+            }
+
             if changed.is_empty()
                 && title_changed.is_none()
                 && description_changed.is_none()
                 && due_changed.is_none()
                 && schedule_changed.is_none()
+                && group_changed.is_none()
+                && action_changed.is_none()
             {
-                return load_task_detail(tx, &input.id);
+                return load_task_detail(tx, &input.id, workspace_dir.as_deref());
             }
 
             task.updated_at = now;
@@ -500,6 +763,22 @@ impl TaskService {
             if let Some((old_schedule, new_schedule)) = &schedule_changed {
                 record_schedule_change(tx, &task.id, old_schedule, new_schedule, now)?;
             }
+            if let Some((old_group_id, old_group_name, new_group_id, new_group_name)) = &group_changed
+            {
+                record_group_change_event(
+                    tx,
+                    &task.id,
+                    old_group_id,
+                    old_group_name,
+                    new_group_id,
+                    new_group_name,
+                    now,
+                    None,
+                )?;
+            }
+            if let Some((old_action, new_action)) = &action_changed {
+                record_current_action_event(tx, &task.id, old_action, new_action, now)?;
+            }
             if !changed.is_empty() {
                 event_repository::insert(
                     tx,
@@ -511,12 +790,13 @@ impl TaskService {
             }
 
             search_service::reindex_task(tx, &task.id)?;
-            load_task_detail(tx, &task.id)
+            load_task_detail(tx, &task.id, workspace_dir.as_deref())
         })
     }
 
     /// 完成待办（仅待办中的任务可以完成）。可同时填写完成说明；未触发的提醒会被取消。
     pub fn complete_task(&self, input: CompleteTaskInput) -> AppResult<TaskDetail> {
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
             let mut task = find_active_task(tx, &input.id)?;
             if task.status == STATUS_COMPLETED {
@@ -558,12 +838,13 @@ impl TaskService {
             )?;
 
             search_service::reindex_task(tx, &task.id)?;
-            load_task_detail(tx, &task.id)
+            load_task_detail(tx, &task.id, workspace_dir.as_deref())
         })
     }
 
     /// 重新打开已完成任务。不自动恢复旧提醒。
     pub fn reopen_task(&self, id: &str) -> AppResult<TaskDetail> {
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
             let task = find_active_task(tx, id)?;
             if task.status == STATUS_TODO {
@@ -576,7 +857,7 @@ impl TaskService {
             }
             let now = now_ms();
             transition_status_in_tx(tx, task, STATUS_TODO, "", now)?;
-            load_task_detail(tx, id)
+            load_task_detail(tx, id, workspace_dir.as_deref())
         })
     }
 
@@ -586,11 +867,12 @@ impl TaskService {
             return Err(AppError::InvalidInput("无效的任务状态".into()));
         }
         let reason = normalize_status_reason(input.reason.as_deref())?;
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
             let task = find_active_task(tx, &input.id)?;
             let now = now_ms();
             transition_status_in_tx(tx, task, input.status, &reason, now)?;
-            load_task_detail(tx, &input.id)
+            load_task_detail(tx, &input.id, workspace_dir.as_deref())
         })
     }
 
@@ -631,6 +913,7 @@ impl TaskService {
         scheduled_date: Option<String>,
     ) -> AppResult<TaskDetail> {
         let new_date = validate_optional_scheduled_date(scheduled_date.as_deref())?;
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
             let mut task = find_active_task(tx, task_id)?;
             if task.status != STATUS_TODO {
@@ -639,7 +922,7 @@ impl TaskService {
                 ));
             }
             if task.scheduled_date == new_date {
-                return load_task_detail(tx, task_id);
+                return load_task_detail(tx, task_id, workspace_dir.as_deref());
             }
             let now = now_ms();
             let old_date = task.scheduled_date.clone();
@@ -647,7 +930,7 @@ impl TaskService {
             task.updated_at = now;
             task_repository::update(tx, &task)?;
             record_schedule_change(tx, &task.id, &old_date, &new_date, now)?;
-            load_task_detail(tx, task_id)
+            load_task_detail(tx, task_id, workspace_dir.as_deref())
         })
     }
 
@@ -715,9 +998,7 @@ impl TaskService {
     // 任务衍生与替代
     // -----------------------------------------------------------------------
 
-    fn validate_related_input(
-        input: &CreateRelatedTaskInput,
-    ) -> AppResult<(String, String, i64, Option<i64>, Option<String>, String)> {
+    fn validate_related_input(input: &CreateRelatedTaskInput) -> AppResult<RelatedTaskFields> {
         let title = require_text(&input.title, "标题", MAX_TITLE)?;
         let description = optional_text(
             input.description.as_deref().unwrap_or(""),
@@ -731,11 +1012,20 @@ impl TaskService {
         };
         let scheduled_date = validate_optional_scheduled_date(input.scheduled_date.as_deref())?;
         let note = normalize_status_reason(input.note.as_deref())?;
-        Ok((title, description, priority, due_at, scheduled_date, note))
+        let current_action = normalize_current_action(input.current_action.as_deref())?;
+        Ok(RelatedTaskFields {
+            title,
+            description,
+            priority,
+            due_at,
+            scheduled_date,
+            note,
+            current_action,
+        })
     }
 
     /// 在事务中插入关联任务的基础记录（不写关系、不处理原任务状态）。
-    /// 返回新任务 ID。
+    /// 返回新任务 ID。`operation_id` 写入本次操作产生的事件 payload，便于审计关联排查。
     #[allow(clippy::too_many_arguments)]
     fn insert_related_task_in_tx(
         tx: &Transaction<'_>,
@@ -744,12 +1034,16 @@ impl TaskService {
         priority: i64,
         due_at: Option<i64>,
         scheduled_date: Option<String>,
+        group_id: Option<String>,
+        current_action: String,
         copied_steps: &[String],
         relation_type: &str,
         related_task_id: &str,
+        operation_id: &str,
         now: i64,
     ) -> AppResult<String> {
         let task_id = new_id();
+        let group_name = group_name_or_none(tx, group_id.as_deref())?;
         let task = Task {
             id: task_id.clone(),
             title,
@@ -766,6 +1060,8 @@ impl TaskService {
             scheduled_date: scheduled_date.clone(),
             status_reason: String::new(),
             status_changed_at: None,
+            group_id: group_id.clone(),
+            current_action: current_action.clone(),
         };
         task_repository::insert(tx, &task)?;
 
@@ -795,9 +1091,27 @@ impl TaskService {
                 "scheduled_date": task.scheduled_date,
                 "related_task_id": related_task_id,
                 "relation_type": relation_type,
+                "group_id": task.group_id,
+                "current_action": task.current_action,
+                "operation_id": operation_id,
             }),
             now,
         )?;
+        if group_id.is_some() {
+            record_group_change_event(
+                tx,
+                &task_id,
+                &None,
+                &None,
+                &group_id,
+                &group_name,
+                now,
+                Some(operation_id),
+            )?;
+        }
+        if !current_action.is_empty() {
+            record_current_action_event(tx, &task_id, "", &current_action, now)?;
+        }
         if scheduled_date.is_some() {
             record_schedule_change(tx, &task_id, &None, &scheduled_date, now)?;
         }
@@ -806,12 +1120,36 @@ impl TaskService {
     }
 
     /// 创建衍生任务：新任务 DERIVED_FROM 原任务，原任务状态保持不变。
+    ///
+    /// V1.3.1：默认继承原任务事项；原任务没有事项时自动创建未命名事项，并将原任务与新任务同时归入。
     pub fn create_derived_task(&self, input: CreateRelatedTaskInput) -> AppResult<TaskDetail> {
-        let (title, description, priority, due_at, scheduled_date, note) =
-            Self::validate_related_input(&input)?;
+        let RelatedTaskFields {
+            title,
+            description,
+            priority,
+            due_at,
+            scheduled_date,
+            note,
+            current_action,
+        } = Self::validate_related_input(&input)?;
+        let request_id = normalize_request_id(input.request_id.as_deref());
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
-            let source = find_active_task(tx, &input.source_task_id)?;
+            if let Some(detail) =
+                replay_related_request_in_tx(tx, &request_id, workspace_dir.as_deref())?
+            {
+                return Ok(detail);
+            }
+            let mut source = find_active_task(tx, &input.source_task_id)?;
             let now = now_ms();
+            let operation_id = new_id();
+            let group_id = resolve_related_group_in_tx(
+                tx,
+                &input.group_id,
+                &mut source,
+                &operation_id,
+                now,
+            )?;
 
             let copied_steps: Vec<String> = if input.copy_unfinished_steps {
                 step_repository::list_by_task(tx, &source.id)?
@@ -830,9 +1168,12 @@ impl TaskService {
                 priority,
                 due_at,
                 scheduled_date,
+                group_id,
+                current_action,
                 &copied_steps,
                 RELATION_DERIVED_FROM,
                 &source.id,
+                &operation_id,
                 now,
             )?;
 
@@ -864,6 +1205,7 @@ impl TaskService {
                     "related_task_id": source.id,
                     "related_title": source.title,
                     "note": note,
+                    "operation_id": operation_id,
                 }),
                 now,
             )?;
@@ -879,6 +1221,7 @@ impl TaskService {
                     "related_task_id": new_task_id,
                     "related_title": title,
                     "note": note,
+                    "operation_id": operation_id,
                 }),
                 now,
             )?;
@@ -892,23 +1235,44 @@ impl TaskService {
                     "derived_title": title,
                     "note": note,
                     "relation": relation_payload,
+                    "operation_id": operation_id,
                 }),
                 now,
             )?;
 
+            if let Some(key) = &request_id {
+                request_repository::insert(tx, key, &new_task_id, now)?;
+            }
+
             search_service::reindex_task(tx, &source.id)?;
-            load_task_detail(tx, &new_task_id)
+            load_task_detail(tx, &new_task_id, workspace_dir.as_deref())
         })
     }
 
     /// 创建替代任务：新任务 SUPERSEDES 原任务，原任务自动进入 SUPERSEDED 并取消未触发提醒。
     /// 新任务、关系、原任务状态与全部事件在同一事务内完成，任一步失败整体回滚。
+    ///
+    /// V1.3.1：默认继承原任务事项；原任务没有事项时自动创建未命名事项，并将原任务与新任务同时归入。
+    /// 自动归组只修改事项归属，原任务状态变化仍严格遵循 V1.3.0 替代规则。
     pub fn create_superseding_task(&self, input: CreateRelatedTaskInput) -> AppResult<TaskDetail> {
-        let (title, description, priority, due_at, scheduled_date, note) =
-            Self::validate_related_input(&input)?;
+        let RelatedTaskFields {
+            title,
+            description,
+            priority,
+            due_at,
+            scheduled_date,
+            note,
+            current_action,
+        } = Self::validate_related_input(&input)?;
+        let request_id = normalize_request_id(input.request_id.as_deref());
+        let workspace_dir = workspace_dir_of(&self.db);
         self.db.with_tx(|tx| {
+            if let Some(detail) =
+                replay_related_request_in_tx(tx, &request_id, workspace_dir.as_deref())?
+            {
+                return Ok(detail);
+            }
             let mut source = find_active_task(tx, &input.source_task_id)?;
-            let now = now_ms();
 
             match source.status {
                 STATUS_TODO | STATUS_SUPERSEDED => {}
@@ -936,6 +1300,16 @@ impl TaskService {
                 )));
             }
 
+            let now = now_ms();
+            let operation_id = new_id();
+            let group_id = resolve_related_group_in_tx(
+                tx,
+                &input.group_id,
+                &mut source,
+                &operation_id,
+                now,
+            )?;
+
             let old_status = source.status;
             let new_task_id = Self::insert_related_task_in_tx(
                 tx,
@@ -944,9 +1318,12 @@ impl TaskService {
                 priority,
                 due_at,
                 scheduled_date,
+                group_id,
+                current_action,
                 &[],
                 RELATION_SUPERSEDES,
                 &source.id,
+                &operation_id,
                 now,
             )?;
 
@@ -987,6 +1364,7 @@ impl TaskService {
                     "related_task_id": source.id,
                     "related_title": source.title,
                     "note": note,
+                    "operation_id": operation_id,
                 }),
                 now,
             )?;
@@ -1012,12 +1390,138 @@ impl TaskService {
                     "superseded_by_title": title,
                     "reason": effective_reason,
                     "note": note,
+                    "operation_id": operation_id,
                 }),
                 now,
             )?;
 
+            if let Some(key) = &request_id {
+                request_repository::insert(tx, key, &new_task_id, now)?;
+            }
+
             search_service::reindex_task(tx, &source.id)?;
-            load_task_detail(tx, &new_task_id)
+            load_task_detail(tx, &new_task_id, workspace_dir.as_deref())
+        })
+    }
+
+    /// 创建后续任务（FOLLOWS）：新任务自然承接原任务，原任务状态保持不变
+    /// （不自动完成、取消或替代）；任何状态的原任务都允许创建后续任务。
+    ///
+    /// V1.3.1：默认继承原任务事项；原任务没有事项时自动创建未命名事项，并将原任务与新任务同时归入。
+    pub fn create_following_task(&self, input: CreateRelatedTaskInput) -> AppResult<TaskDetail> {
+        let RelatedTaskFields {
+            title,
+            description,
+            priority,
+            due_at,
+            scheduled_date,
+            note,
+            current_action,
+        } = Self::validate_related_input(&input)?;
+        let request_id = normalize_request_id(input.request_id.as_deref());
+        let workspace_dir = workspace_dir_of(&self.db);
+        self.db.with_tx(|tx| {
+            if let Some(detail) =
+                replay_related_request_in_tx(tx, &request_id, workspace_dir.as_deref())?
+            {
+                return Ok(detail);
+            }
+            let mut source = find_active_task(tx, &input.source_task_id)?;
+            let now = now_ms();
+            let operation_id = new_id();
+            let group_id = resolve_related_group_in_tx(
+                tx,
+                &input.group_id,
+                &mut source,
+                &operation_id,
+                now,
+            )?;
+
+            let new_task_id = Self::insert_related_task_in_tx(
+                tx,
+                title.clone(),
+                description,
+                priority,
+                due_at,
+                scheduled_date,
+                group_id,
+                current_action,
+                &[],
+                RELATION_FOLLOWS,
+                &source.id,
+                &operation_id,
+                now,
+            )?;
+
+            let relation = TaskRelation {
+                id: new_id(),
+                source_task_id: new_task_id.clone(),
+                target_task_id: source.id.clone(),
+                relation_type: RELATION_FOLLOWS.to_string(),
+                note: note.clone(),
+                created_at: now,
+            };
+            relation_repository::insert(tx, &relation)?;
+
+            let relation_payload = json!({
+                "relation_id": relation.id,
+                "relation_type": RELATION_FOLLOWS,
+                "source_task_id": new_task_id,
+                "target_task_id": source.id,
+                "note": note,
+            });
+            event_repository::insert(
+                tx,
+                &new_task_id,
+                "TASK_RELATION_CREATED",
+                &json!({
+                    "relation_id": relation.id,
+                    "relation_type": RELATION_FOLLOWS,
+                    "role": "source",
+                    "related_task_id": source.id,
+                    "related_title": source.title,
+                    "note": note,
+                    "operation_id": operation_id,
+                }),
+                now,
+            )?;
+            // 原任务记录关系创建与后续任务事件；不改变原任务状态。
+            event_repository::insert(
+                tx,
+                &source.id,
+                "TASK_RELATION_CREATED",
+                &json!({
+                    "relation_id": relation.id,
+                    "relation_type": RELATION_FOLLOWS,
+                    "role": "target",
+                    "related_task_id": new_task_id,
+                    "related_title": title,
+                    "note": note,
+                    "operation_id": operation_id,
+                }),
+                now,
+            )?;
+            event_repository::insert(
+                tx,
+                &source.id,
+                "TASK_FOLLOW_UP_CREATED",
+                &json!({
+                    "relation_id": relation.id,
+                    "follow_up_task_id": new_task_id,
+                    "follow_up_title": title,
+                    "note": note,
+                    "relation": relation_payload,
+                    "operation_id": operation_id,
+                }),
+                now,
+            )?;
+
+            if let Some(key) = &request_id {
+                request_repository::insert(tx, key, &new_task_id, now)?;
+            }
+
+            search_service::reindex_task(tx, &source.id)?;
+            load_task_detail(tx, &new_task_id, workspace_dir.as_deref())
         })
     }
 }

@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use crate::database::WorkspaceDb;
 use crate::errors::{AppError, AppResult};
+use crate::models::attachment::Attachment;
+use crate::models::group::{TaskGroupDetail, TaskGroupSummary, TimelineEntry};
 use crate::models::note::TaskNote;
 use crate::models::step::TaskStep;
 use crate::models::task::{TaskDetail, TaskEvent, TaskRelationView, TaskSummary};
 use crate::models::workspace::WorkspaceInfo;
+use crate::services::group_service::GroupService;
 use crate::services::search_service::{SearchQuery, SearchResult, SearchService};
 use crate::services::task_service::TaskService;
 use crate::workspace::manager::WorkspaceManager;
@@ -132,5 +135,55 @@ impl AgentAccess {
         task_id: &str,
     ) -> AppResult<Vec<TaskRelationView>> {
         Ok(self.get_task(workspace_id, task_id)?.relations)
+    }
+
+    /// 读取任务的过程记录附件元数据（只读；`relativePath` 为工作空间内相对路径，
+    /// 不暴露任何工作空间之外的绝对路径，也不提供文件读取/执行能力）。
+    pub fn get_task_attachments(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> AppResult<Vec<Attachment>> {
+        Ok(self.get_task(workspace_id, task_id)?.attachments)
+    }
+
+    /// 读取任务当前行动（只读）。
+    pub fn get_task_current_action(
+        &self,
+        workspace_id: &str,
+        task_id: &str,
+    ) -> AppResult<String> {
+        Ok(self.get_task(workspace_id, task_id)?.task.current_action)
+    }
+
+    /// 列出工作空间内的事项（只读）。
+    pub fn list_groups(&self, workspace_id: &str) -> AppResult<Vec<TaskGroupSummary>> {
+        let db = self.ensure_db(workspace_id)?;
+        GroupService::new(db).list_groups()
+    }
+
+    /// 读取事项详情：包含事项下的任务、内部任务关系与跨事项关系（只读）。
+    pub fn get_group(&self, workspace_id: &str, group_id: &str) -> AppResult<TaskGroupDetail> {
+        let db = self.ensure_db(workspace_id)?;
+        GroupService::new(db).get_group(group_id)
+    }
+
+    /// 读取事项下的任务列表（只读）。
+    pub fn get_group_tasks(
+        &self,
+        workspace_id: &str,
+        group_id: &str,
+    ) -> AppResult<Vec<TaskSummary>> {
+        Ok(self.get_group(workspace_id, group_id)?.tasks)
+    }
+
+    /// 读取事项时间线（事项事件 + 事项内任务事件，只读）。
+    pub fn get_group_timeline(
+        &self,
+        workspace_id: &str,
+        group_id: &str,
+    ) -> AppResult<Vec<TimelineEntry>> {
+        let db = self.ensure_db(workspace_id)?;
+        GroupService::new(db).timeline(group_id)
     }
 }

@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { RouterLink } from "vue-router";
 
 import AppIcon from "@/components/common/AppIcon.vue";
+import { groupStore } from "@/stores/group";
 import { taskStore } from "@/stores/task";
 import WorkspaceSelector from "./WorkspaceSelector.vue";
 
@@ -12,6 +13,12 @@ const navItems = computed(() => [
     label: "待办",
     icon: "inbox",
     badge: taskStore.state.pending.length,
+  },
+  {
+    to: "/groups",
+    label: "事项",
+    icon: "folder",
+    badge: groupStore.state.groups.length,
   },
   { to: "/calendar", label: "日历", icon: "calendar", badge: null },
   {

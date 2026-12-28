@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { RouterLink } from "vue-router";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
@@ -14,6 +15,8 @@ import {
   STATUS_TODO,
   type TaskRelationView,
 } from "@/types/task";
+import { groupStore } from "@/stores/group";
+import { settingsStore } from "@/stores/settings";
 import { taskStore } from "@/stores/task";
 import { uiStore } from "@/stores/ui";
 import { eventDetail, eventLabel } from "@/utils/events";
@@ -24,13 +27,8 @@ import {
   statusTagClass,
 } from "@/utils/status";
 import { todayKey, weekdayLabel } from "@/utils/calendar";
-import {
-  dueLabel,
-  formatDateTime,
-  formatShortDateTime,
-  fromDateTimeLocal,
-  toDateTimeLocal,
-} from "@/utils/format";
+import { dueLabel, formatDateTime, formatShortDateTime, fromDateTimeLocal, toDateTimeLocal } from "@/utils/format";
+import { groupDisplayName } from "@/utils/group";
 import CompletionEditor from "./CompletionEditor.vue";
 import TaskNotes from "./TaskNotes.vue";
 import TaskRelationDialog from "./TaskRelationDialog.vue";
@@ -46,6 +44,44 @@ const isSuperseded = computed(() => status.value === STATUS_SUPERSEDED);
 const canSupersede = computed(() => isTodo.value || isSuperseded.value);
 const reminder = computed(() => detail.value?.reminder ?? null);
 const relations = computed(() => detail.value?.relations ?? []);
+const groups = computed(() => groupStore.state.groups);
+const taskGroupName = computed(() => {
+  const gid = task.value?.groupId;
+  if (!gid) return "";
+  const group = groups.value.find((g) => g.id === gid);
+  return group ? groupDisplayName(group) : "";
+});
+const relationGroups = computed(() => {
+  const list = relations.value;
+  const groupsDef = [
+    {
+      key: "follows-in",
+      label: "后续任务",
+      items: list.filter((r) => r.relationType === "FOLLOWS" && r.role === "target"),
+    },
+    {
+      key: "follows-out",
+      label: "前置任务",
+      items: list.filter((r) => r.relationType === "FOLLOWS" && r.role === "source"),
+    },
+    {
+      key: "derived-in",
+      label: "衍生任务",
+      items: list.filter((r) => r.relationType === "DERIVED_FROM" && r.role === "target"),
+    },
+    {
+      key: "derived-out",
+      label: "衍生来源",
+      items: list.filter((r) => r.relationType === "DERIVED_FROM" && r.role === "source"),
+    },
+    {
+      key: "supersedes",
+      label: "替代关系",
+      items: list.filter((r) => r.relationType === "SUPERSEDES"),
+    },
+  ];
+  return groupsDef.filter((g) => g.items.length);
+});
 const unfinishedStepCount = computed(
   () => detail.value?.steps.filter((s) => !s.isCompleted).length ?? 0,
 );
@@ -83,7 +119,43 @@ const reasonInput = ref("");
 const statusBusy = ref(false);
 const showRestore = ref(false);
 const restoring = ref(false);
-const relationMode = ref<"derived" | "superseding" | null>(null);
+const relationMode = ref<"derived" | "superseding" | "following" | null>(null);
+const editingAction = ref(false);
+const actionInput = ref("");
+const actionError = ref("");
+const savingAction = ref(false);
+
+function openActionEditor(): void {
+  actionError.value = "";
+  actionInput.value = task.value?.currentAction ?? "";
+  editingAction.value = true;
+}
+
+function cancelActionEditor(): void {
+  editingAction.value = false;
+  actionError.value = "";
+}
+
+async function saveCurrentAction(): Promise<void> {
+  const current = task.value;
+  if (!current || savingAction.value) return;
+  const value = actionInput.value.trim();
+  if (value.length > 500) {
+    actionError.value = "当前行动最多 500 个字符";
+    return;
+  }
+  savingAction.value = true;
+  const ok = await taskStore.setCurrentAction(current.id, value);
+  savingAction.value = false;
+  if (ok) editingAction.value = false;
+}
+
+async function changeTaskGroup(event: Event): Promise<void> {
+  const current = task.value;
+  if (!current) return;
+  const value = (event.target as HTMLSelectElement).value;
+  await taskStore.setTaskGroup(current.id, value || null);
+}
 
 const restoreMessage = computed(() => {
   const current = task.value;
@@ -118,7 +190,22 @@ function relationPhrase(r: TaskRelationView): string {
   if (r.relationType === "SUPERSEDES") {
     return r.role === "source" ? "替代了" : "被替代为";
   }
+  if (r.relationType === "FOLLOWS") {
+    return r.role === "source" ? "承接自" : "后续任务";
+  }
   return "关联";
+}
+
+function relationBadgeLabel(type: string): string {
+  if (type === "SUPERSEDES") return "替代";
+  if (type === "FOLLOWS") return "后续";
+  return "衍生";
+}
+
+function relationBadgeClass(type: string): string {
+  if (type === "SUPERSEDES") return "bg-slate-200 text-slate-600";
+  if (type === "FOLLOWS") return "bg-accent-soft text-accent-strong";
+  return "bg-violet-50 text-violet-600";
 }
 
 function openRelated(r: TaskRelationView): void {
@@ -173,8 +260,16 @@ watch(
     reasonInput.value = "";
     showRestore.value = false;
     relationMode.value = null;
+    editingAction.value = false;
+    actionInput.value = "";
+    actionError.value = "";
   },
 );
+
+onMounted(() => {
+  void settingsStore.ensureSettings();
+  if (!groupStore.state.loaded) void groupStore.loadGroups();
+});
 
 function openScheduleEditor() {
   scheduleError.value = "";
@@ -301,6 +396,13 @@ async function confirmDelete() {
             >
               来自模板
             </span>
+            <span
+              v-if="task.groupId"
+              class="tag bg-accent-soft text-accent-strong"
+            >
+              <AppIcon name="folder" :size="11" />
+              {{ taskGroupName || "所属事项" }}
+            </span>
           </div>
           <h2 class="mt-1.5 break-words text-[17px] font-semibold leading-6 text-slate-800">
             {{ task.title }}
@@ -336,6 +438,72 @@ async function confirmDelete() {
     </header>
 
     <div class="flex-1 space-y-6 px-5 py-4">
+      <!-- 当前行动 -->
+      <section>
+        <div class="mb-2 flex items-center justify-between">
+          <h3 class="section-title">当前行动</h3>
+          <button
+            v-if="!editingAction && task.currentAction"
+            class="btn-ghost !px-2 !py-1 !text-xs"
+            type="button"
+            @click="openActionEditor"
+          >
+            <AppIcon name="edit" :size="12" />
+            修改
+          </button>
+        </div>
+        <div v-if="editingAction" class="space-y-1.5">
+          <input
+            v-model="actionInput"
+            class="input py-1.5 text-xs"
+            type="text"
+            maxlength="500"
+            placeholder="当前最应该执行的具体行动（可留空）"
+            autocomplete="off"
+            @keydown.enter.prevent="saveCurrentAction"
+            @keydown.esc.prevent="cancelActionEditor"
+          />
+          <div class="flex items-center justify-between gap-2">
+            <p v-if="actionError" class="text-[11px] font-medium text-rose-600">
+              {{ actionError }}
+            </p>
+            <div class="ml-auto flex gap-1.5">
+              <button
+                class="btn-secondary !px-2.5 !py-1 !text-xs"
+                type="button"
+                :disabled="savingAction"
+                @click="cancelActionEditor"
+              >
+                取消
+              </button>
+              <button
+                class="btn-primary !px-2.5 !py-1 !text-xs"
+                type="button"
+                :disabled="savingAction"
+                @click="saveCurrentAction"
+              >
+                {{ savingAction ? "保存中…" : "保存" }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <p
+          v-else-if="task.currentAction"
+          class="whitespace-pre-wrap break-words rounded-lg border border-accent/25 bg-accent-soft/50 px-3 py-2 text-sm leading-6 text-slate-700"
+        >
+          {{ task.currentAction }}
+        </p>
+        <button
+          v-else
+          class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300 px-3 py-2 text-xs text-slate-400 transition hover:border-accent/50 hover:text-accent-strong"
+          type="button"
+          @click="openActionEditor"
+        >
+          <AppIcon name="plus" :size="13" />
+          设置当前行动
+        </button>
+      </section>
+
       <!-- 已终止状态摘要 -->
       <section
         v-if="isTerminated"
@@ -462,6 +630,29 @@ async function confirmDelete() {
             </template>
           </div>
         </div>
+        <div class="col-span-2">
+          <p class="text-[11px] text-slate-400">所属事项</p>
+          <div class="mt-1 flex flex-wrap items-center gap-1.5">
+            <select
+              class="input flex-1 !py-1 !text-xs"
+              :value="task.groupId ?? ''"
+              aria-label="所属事项"
+              @change="changeTaskGroup"
+            >
+              <option value="">未归类</option>
+              <option v-for="g in groups" :key="g.id" :value="g.id">
+                {{ groupDisplayName(g) }}
+              </option>
+            </select>
+            <RouterLink
+              v-if="task.groupId"
+              :to="`/groups/${task.groupId}`"
+              class="btn-ghost shrink-0 !px-2 !py-1 !text-[11px]"
+            >
+              查看事项
+            </RouterLink>
+          </div>
+        </div>
         <div v-if="task.completedAt != null" class="col-span-2">
           <p class="text-[11px] text-slate-400">完成时间</p>
           <p class="mt-0.5 text-xs font-medium text-emerald-600">
@@ -572,6 +763,14 @@ async function confirmDelete() {
 
         <div class="grid grid-cols-2 gap-2 pt-1">
           <button
+            class="btn-secondary col-span-2 !py-1.5 !text-xs"
+            type="button"
+            @click="relationMode = 'following'"
+          >
+            <AppIcon name="relation" :size="14" />
+            创建后续任务
+          </button>
+          <button
             class="btn-secondary !py-1.5 !text-xs"
             type="button"
             @click="relationMode = 'derived'"
@@ -608,14 +807,24 @@ async function confirmDelete() {
             @submit="saveCompletionNote"
           />
         </div>
-        <button
-          class="btn-secondary w-full !py-1.5 !text-xs"
-          type="button"
-          @click="relationMode = 'derived'"
-        >
-          <AppIcon name="relation" :size="14" />
-          创建衍生任务
-        </button>
+        <div class="grid grid-cols-2 gap-2">
+          <button
+            class="btn-secondary col-span-2 !py-1.5 !text-xs"
+            type="button"
+            @click="relationMode = 'following'"
+          >
+            <AppIcon name="relation" :size="14" />
+            创建后续任务
+          </button>
+          <button
+            class="btn-secondary col-span-2 !py-1.5 !text-xs"
+            type="button"
+            @click="relationMode = 'derived'"
+          >
+            <AppIcon name="relation" :size="14" />
+            创建衍生任务
+          </button>
+        </div>
       </section>
 
       <!-- 已终止：恢复为待办 / 关联任务 -->
@@ -630,6 +839,14 @@ async function confirmDelete() {
           恢复为待办
         </button>
         <div class="grid grid-cols-2 gap-2">
+          <button
+            class="btn-secondary col-span-2 !py-1.5 !text-xs"
+            type="button"
+            @click="relationMode = 'following'"
+          >
+            <AppIcon name="relation" :size="14" />
+            创建后续任务
+          </button>
           <button
             class="btn-secondary !py-1.5 !text-xs"
             type="button"
@@ -775,7 +992,7 @@ async function confirmDelete() {
 
       <TaskNotes />
 
-      <!-- 任务关系 -->
+      <!-- 任务关系（按语义分组展示） -->
       <section>
         <h3 class="section-title mb-2">
           任务关系
@@ -786,69 +1003,73 @@ async function confirmDelete() {
             {{ relations.length }}
           </span>
         </h3>
-        <div v-if="relations.length" class="space-y-1.5">
-          <div
-            v-for="r in relations"
-            :key="r.id"
-            class="rounded-lg border border-slate-200 bg-surface-raised px-3 py-2 text-xs"
-          >
-            <div class="flex items-start justify-between gap-2">
-              <button
-                type="button"
-                class="min-w-0 flex-1 text-left leading-5"
-                :class="
-                  r.relatedDeletedAt
-                    ? 'cursor-default'
-                    : 'hover:text-accent-strong'
-                "
-                :disabled="!!r.relatedDeletedAt"
-                :title="r.relatedDeletedAt ? '关联任务已删除' : '点击查看关联任务'"
-                @click="openRelated(r)"
+        <div v-if="relationGroups.length" class="space-y-3">
+          <div v-for="group in relationGroups" :key="group.key">
+            <p class="mb-1.5 text-[11px] font-medium text-slate-400">
+              {{ group.label }}
+              <span class="font-normal">{{ group.items.length }}</span>
+            </p>
+            <div class="space-y-1.5">
+              <div
+                v-for="r in group.items"
+                :key="r.id"
+                class="rounded-lg border border-slate-200 bg-surface-raised px-3 py-2 text-xs"
               >
-                <span
-                  class="tag mr-1.5"
-                  :class="
-                    r.relationType === 'SUPERSEDES'
-                      ? 'bg-slate-200 text-slate-600'
-                      : 'bg-violet-50 text-violet-600'
-                  "
+                <div class="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    class="min-w-0 flex-1 text-left leading-5"
+                    :class="
+                      r.relatedDeletedAt
+                        ? 'cursor-default'
+                        : 'hover:text-accent-strong'
+                    "
+                    :disabled="!!r.relatedDeletedAt"
+                    :title="r.relatedDeletedAt ? '关联任务已删除' : '点击查看关联任务'"
+                    @click="openRelated(r)"
+                  >
+                    <span
+                      class="tag mr-1.5"
+                      :class="relationBadgeClass(r.relationType)"
+                    >
+                      {{ relationBadgeLabel(r.relationType) }}
+                    </span>
+                    <span class="text-slate-400">{{ relationPhrase(r) }}</span>
+                    <span class="font-medium text-slate-700">
+                      「{{ r.relatedTitle }}」
+                    </span>
+                  </button>
+                  <span
+                    class="tag shrink-0"
+                    :class="statusTagClass(r.relatedStatus)"
+                  >
+                    {{ statusLabel(r.relatedStatus) }}
+                  </span>
+                </div>
+                <p
+                  v-if="r.note"
+                  class="mt-1 break-words text-[11px] leading-4 text-slate-500"
                 >
-                  {{ r.relationType === "SUPERSEDES" ? "替代" : "衍生" }}
-                </span>
-                <span class="text-slate-400">{{ relationPhrase(r) }}</span>
-                <span class="font-medium text-slate-700">
-                  「{{ r.relatedTitle }}」
-                </span>
-              </button>
-              <span
-                class="tag shrink-0"
-                :class="statusTagClass(r.relatedStatus)"
-              >
-                {{ statusLabel(r.relatedStatus) }}
-              </span>
-            </div>
-            <p
-              v-if="r.note"
-              class="mt-1 break-words text-[11px] leading-4 text-slate-500"
-            >
-              备注：{{ r.note }}
-            </p>
-            <p
-              v-if="r.relatedStatusReason"
-              class="mt-1 break-words text-[11px] leading-4 text-slate-500"
-            >
-              关联任务状态原因：{{ r.relatedStatusReason }}
-            </p>
-            <div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
-              <span>关联任务创建于 {{ formatShortDateTime(r.relatedCreatedAt) }}</span>
-              <span>关系建立于 {{ formatShortDateTime(r.createdAt) }}</span>
-              <span v-if="r.relatedDeletedAt" class="text-rose-500">
-                关联任务已删除
-              </span>
+                  备注：{{ r.note }}
+                </p>
+                <p
+                  v-if="r.relatedStatusReason"
+                  class="mt-1 break-words text-[11px] leading-4 text-slate-500"
+                >
+                  关联任务状态原因：{{ r.relatedStatusReason }}
+                </p>
+                <div class="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                  <span>关联任务创建于 {{ formatShortDateTime(r.relatedCreatedAt) }}</span>
+                  <span>关系建立于 {{ formatShortDateTime(r.createdAt) }}</span>
+                  <span v-if="r.relatedDeletedAt" class="text-rose-500">
+                    关联任务已删除
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
-        <p v-else class="text-xs text-slate-400">暂无衍生或替代关系</p>
+        <p v-else class="text-xs text-slate-400">暂无衍生、替代或后续关系</p>
       </section>
 
       <!-- 事件历史 -->

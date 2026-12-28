@@ -1,6 +1,8 @@
 pub mod app;
+pub mod attachment;
 pub mod backup;
 pub mod calendar;
+pub mod group;
 pub mod note;
 pub mod quick_add;
 pub mod reminder;

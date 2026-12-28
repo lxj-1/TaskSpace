@@ -1,5 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  Attachment,
+  AttachmentCheckResult,
+  AttachmentPreview,
   CompleteTaskInput,
   CreateRelatedTaskInput,
   CreateTaskInput,
@@ -65,6 +68,51 @@ export const taskApi = {
 
   createSuperseding(input: CreateRelatedTaskInput): Promise<TaskDetail> {
     return invoke<TaskDetail>("task_create_superseding", { input });
+  },
+
+  createFollowing(input: CreateRelatedTaskInput): Promise<TaskDetail> {
+    return invoke<TaskDetail>("task_create_following", { input });
+  },
+
+  // ---- 附件 ----
+  addAttachments(
+    workspaceId: string,
+    noteId: string,
+    sourcePaths: string[],
+  ): Promise<Attachment[]> {
+    return invoke<Attachment[]>("attachment_add", {
+      input: { workspaceId, noteId, sourcePaths },
+    });
+  },
+
+  listAttachments(workspaceId: string, noteId: string): Promise<Attachment[]> {
+    return invoke<Attachment[]>("attachment_list", {
+      input: { workspaceId, noteId },
+    });
+  },
+
+  deleteAttachment(workspaceId: string, id: string): Promise<void> {
+    return invoke<void>("attachment_delete", { input: { workspaceId, id } });
+  },
+
+  previewAttachment(workspaceId: string, id: string): Promise<AttachmentPreview> {
+    return invoke<AttachmentPreview>("attachment_preview", {
+      input: { workspaceId, id },
+    });
+  },
+
+  openAttachment(workspaceId: string, id: string): Promise<void> {
+    return invoke<void>("attachment_open", { input: { workspaceId, id } });
+  },
+
+  revealAttachment(workspaceId: string, id: string): Promise<void> {
+    return invoke<void>("attachment_reveal", { input: { workspaceId, id } });
+  },
+
+  checkAttachments(workspaceId: string): Promise<AttachmentCheckResult> {
+    return invoke<AttachmentCheckResult>("attachment_check", {
+      input: { workspaceId },
+    });
   },
 
   // ---- 说明记录 ----

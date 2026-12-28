@@ -11,6 +11,18 @@ const router = createRouter({
       meta: { title: "待办" },
     },
     {
+      path: "/groups",
+      name: "groups",
+      component: () => import("@/pages/GroupPage.vue"),
+      meta: { title: "事项" },
+    },
+    {
+      path: "/groups/:id",
+      name: "group-detail",
+      component: () => import("@/pages/GroupDetailPage.vue"),
+      meta: { title: "事项详情" },
+    },
+    {
       path: "/calendar",
       name: "calendar",
       component: () => import("@/pages/CalendarPage.vue"),

@@ -10,12 +10,28 @@ export interface GlobalShortcutSettings {
   shortcut: string;
 }
 
+export type TaskListDisplayMode = "compact" | "two_level" | "detailed";
+
+/** 待办相关用户偏好（V1.3） */
+export interface TaskSettings {
+  /** 创建任务时是否强制要求选择所属事项 */
+  requireTaskGroup: boolean;
+  /** 待办列表展示模式 */
+  taskListDisplayMode: TaskListDisplayMode;
+}
+
 export interface AppSettings {
   version: number;
   appearance: AppearanceSettings;
   globalShortcut: GlobalShortcutSettings;
   /** 最近一次使用的工作空间 ID（供全局快速添加解析目标） */
   lastWorkspaceId: string | null;
+  taskSettings: TaskSettings;
+}
+
+export interface UpdateTaskSettingsInput {
+  requireTaskGroup: boolean;
+  taskListDisplayMode: TaskListDisplayMode;
 }
 
 export interface UpdateAppearanceInput {

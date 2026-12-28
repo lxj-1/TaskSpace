@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::errors::AppResult;
+use crate::services::group_service::GroupService;
 use crate::services::settings_service::SettingsService;
 use crate::workspace::manager::WorkspaceManager;
 
@@ -19,6 +20,17 @@ pub struct QuickAddWorkspace {
     pub is_default: bool,
 }
 
+/// 快速添加窗口可选的事项（用于需要归属事项时快速选择，不要求完整管理能力）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAddGroup {
+    pub id: String,
+    /// 已命名事项为名称；未命名事项为空字符串，由前端展示占位文案（V1.3.1）。
+    pub name: String,
+    /// 是否为尚未命名的事项（V1.3.1）。
+    pub is_unnamed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickAddContext {
@@ -27,6 +39,10 @@ pub struct QuickAddContext {
     pub workspace_name: Option<String>,
     /// 当前可用的工作空间列表，供用户切换（均保证已打开数据库）。
     pub workspaces: Vec<QuickAddWorkspace>,
+    /// 是否要求创建任务时必须选择所属事项（全局设置，默认 false）。
+    pub require_task_group: bool,
+    /// 目标工作空间下的可用事项（供快捷创建选择；为空时需先在主窗口创建事项）。
+    pub groups: Vec<QuickAddGroup>,
 }
 
 fn create_and_show_quick_add_window(app: &AppHandle) {
@@ -86,7 +102,9 @@ pub fn resolve_quick_add_context(
     let all = manager.list_workspaces()?;
     let ok_workspaces: Vec<_> = all.into_iter().filter(|w| w.status == "ok").collect();
 
-    let last_id = settings.get().last_workspace_id;
+    let app_settings = settings.get();
+    let last_id = app_settings.last_workspace_id.clone();
+    let require_task_group = app_settings.task_settings.require_task_group;
     let mut ordered: Vec<_> = ok_workspaces.clone();
     ordered.sort_by_key(|w| {
         if w.is_default {
@@ -110,6 +128,22 @@ pub fn resolve_quick_add_context(
         }
     }
 
+    let groups = match chosen {
+        Some(ws) => manager
+            .get_open_db(&ws.id)
+            .ok()
+            .and_then(|db| GroupService::new(db).list_groups().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| QuickAddGroup {
+                id: g.id,
+                name: g.name,
+                is_unnamed: g.is_unnamed,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
     Ok(QuickAddContext {
         workspace_id: chosen.map(|w| w.id.clone()),
         workspace_name: chosen.map(|w| w.name.clone()),
@@ -121,5 +155,7 @@ pub fn resolve_quick_add_context(
                 is_default: w.is_default,
             })
             .collect(),
+        require_task_group,
+        groups,
     })
 }

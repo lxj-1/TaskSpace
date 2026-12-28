@@ -29,4 +29,8 @@ export interface BackupVerification {
   workspaceName: string | null;
   schemaVersion: number | null;
   createdAt: number | null;
+  /** 备份包内附件元数据数量（旧版备份为 0） */
+  attachmentCount: number;
+  /** 备份包中缺失物理文件的附件原始名称 */
+  missingAttachments: string[];
 }

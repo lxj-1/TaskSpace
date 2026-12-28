@@ -216,6 +216,8 @@ impl TemplateService {
             template_id: Some(template.id),
             completed_step_ids: input.completed_step_ids,
             scheduled_date: None,
+            group_id: input.group_id,
+            current_action: input.current_action,
         };
         TaskService::new(self.db.clone()).create_task(create_input)
     }

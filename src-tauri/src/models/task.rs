@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::attachment::Attachment;
 use super::note::TaskNote;
 use super::reminder::Reminder;
 use super::step::TaskStep;
@@ -15,6 +16,8 @@ pub const STATUS_SUPERSEDED: i64 = 4;
 
 pub const RELATION_DERIVED_FROM: &str = "DERIVED_FROM";
 pub const RELATION_SUPERSEDES: &str = "SUPERSEDES";
+/// 后续任务：新任务自然承接原任务；不改变原任务状态。
+pub const RELATION_FOLLOWS: &str = "FOLLOWS";
 
 pub const PRIORITY_NORMAL: i64 = 0;
 pub const PRIORITY_HIGH: i64 = 1;
@@ -69,6 +72,10 @@ pub struct Task {
     pub status_reason: String,
     /// 进入当前状态的时间（UTC 毫秒）。旧版本未记录时为空，不推测历史。
     pub status_changed_at: Option<i64>,
+    /// 所属事项 ID（V1.3）。为空表示未归类。
+    pub group_id: Option<String>,
+    /// 当前行动（V1.3）：当前最应该执行的具体动作，可为空。
+    pub current_action: String,
 }
 
 /// 列表展示使用的任务摘要。
@@ -96,6 +103,10 @@ pub struct TaskSummary {
     pub status_reason: String,
     /// 进入当前状态的时间（UTC 毫秒）。
     pub status_changed_at: Option<i64>,
+    /// 所属事项 ID（为空表示未归类）。
+    pub group_id: Option<String>,
+    /// 当前行动（可为空）。
+    pub current_action: String,
 }
 
 /// 任务关系记录（数据库中原始行）。
@@ -150,8 +161,10 @@ pub struct TaskDetail {
     pub notes: Vec<TaskNote>,
     pub reminder: Option<Reminder>,
     pub events: Vec<TaskEvent>,
-    /// 与当前任务相关的衍生 / 替代关系。
+    /// 与当前任务相关的衍生 / 替代 / 后续关系。
     pub relations: Vec<TaskRelationView>,
+    /// 任务全部过程记录下的附件元数据（按创建时间升序）。
+    pub attachments: Vec<Attachment>,
 }
 
 /// 创建待办输入。仅 `title` 必填。
@@ -177,6 +190,12 @@ pub struct CreateTaskInput {
     /// 可选：计划完成日期（`YYYY-MM-DD`）。
     #[serde(default)]
     pub scheduled_date: Option<String>,
+    /// 可选：所属事项 ID（为空表示未归类）。
+    #[serde(default)]
+    pub group_id: Option<String>,
+    /// 可选：当前行动。
+    #[serde(default)]
+    pub current_action: Option<String>,
 }
 
 /// 更新待办输入。仅提供的字段会被修改；`dueAt: null` 表示清空截止时间。
@@ -199,6 +218,12 @@ pub struct UpdateTaskInput {
     /// 计划完成日期：省略表示不修改；`null` 表示取消计划；字符串表示设置/修改。
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub scheduled_date: Option<Option<String>>,
+    /// 所属事项：省略表示不修改；`null` 表示移出事项；字符串表示加入/移动到指定事项。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub group_id: Option<Option<String>>,
+    /// 当前行动：省略表示不修改；空字符串表示清空。
+    #[serde(default)]
+    pub current_action: Option<String>,
 }
 
 /// 设置 / 取消单个任务的计划日期。`scheduled_date` 为 `null` 时取消计划。
@@ -285,4 +310,13 @@ pub struct CreateRelatedTaskInput {
     /// 替代任务：原任务已存在替代任务时是否确认继续创建。
     #[serde(default)]
     pub confirm_existing_supersede: bool,
+    /// 所属事项：省略表示继承原任务事项；`null` 表示不归入任何事项；字符串表示指定事项。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub group_id: Option<Option<String>>,
+    /// 可选：当前行动。
+    #[serde(default)]
+    pub current_action: Option<String>,
+    /// 可选：本次创建的幂等键（V1.3.1）。同一键重复提交时返回已创建的任务，不重复创建事项 / 任务 / 关系。
+    #[serde(default)]
+    pub request_id: Option<String>,
 }

@@ -2,6 +2,7 @@
 import { computed } from "vue";
 
 import AppIcon from "@/components/common/AppIcon.vue";
+import { settingsStore } from "@/stores/settings";
 import type { TaskSummary } from "@/types/task";
 import { shortDate, todayKey } from "@/utils/calendar";
 import { dueLabel, formatShortDateTime } from "@/utils/format";
@@ -23,6 +24,18 @@ const emit = defineEmits<{
 
 const completed = computed(() => props.task.status === 1);
 const terminated = computed(() => props.variant === "terminated");
+const isPending = computed(() => props.variant === "pending");
+const displayMode = computed(() => settingsStore.displayMode.value);
+/** 待办列表按设置切换紧凑 / 两级 / 详细；历史与已终止保持完整信息 */
+const pendingCompact = computed(() => isPending.value && displayMode.value === "compact");
+const pendingTwoLevel = computed(() => isPending.value && displayMode.value === "two_level");
+const pendingDetailed = computed(() => isPending.value && displayMode.value === "detailed");
+const showCurrentAction = computed(
+  () =>
+    !completed.value &&
+    !!props.task.currentAction &&
+    ((pendingTwoLevel.value) || (pendingDetailed.value)),
+);
 
 const dueInfo = computed(() => {
   if (props.task.dueAt == null) return null;
@@ -40,12 +53,13 @@ const schedulePast = computed(
 
 <template>
   <div
-    class="group flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-3 transition"
-    :class="
+    class="group flex cursor-pointer items-start gap-3 rounded-xl border transition"
+    :class="[
+      pendingCompact ? 'px-3.5 py-2' : 'px-3.5 py-3',
       selected
         ? 'border-accent/40 bg-accent-soft/70 shadow-sm'
-        : 'border-transparent bg-surface-raised ring-1 ring-slate-200/60 hover:border-slate-200 hover:shadow-sm'
-    "
+        : 'border-transparent bg-surface-raised ring-1 ring-slate-200/60 hover:border-slate-200 hover:shadow-sm',
+    ]"
     @click="emit('select')"
   >
     <button
@@ -101,7 +115,27 @@ const schedulePast = computed(
       </div>
 
       <p
-        v-if="(variant === 'pending' || terminated) && task.description"
+        v-if="showCurrentAction"
+        class="mt-0.5 line-clamp-1 break-words text-xs leading-5 text-slate-500"
+        :title="task.currentAction"
+      >
+        <span class="text-slate-400">当前行动：</span>{{ task.currentAction }}
+      </p>
+
+      <p
+        v-if="pendingDetailed && task.description"
+        class="mt-0.5 line-clamp-1 text-xs text-slate-400"
+      >
+        {{ task.description }}
+      </p>
+      <p
+        v-if="variant === 'terminated' && task.currentAction"
+        class="mt-0.5 line-clamp-2 break-words text-xs leading-5 text-slate-500"
+      >
+        <span class="text-slate-400">当前行动：</span>{{ task.currentAction }}
+      </p>
+      <p
+        v-if="variant === 'terminated' && task.description"
         class="mt-0.5 line-clamp-1 text-xs text-slate-400"
       >
         {{ task.description }}
@@ -121,7 +155,10 @@ const schedulePast = computed(
         <span class="text-slate-400">原因：</span>{{ task.statusReason }}
       </p>
 
-      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+      <div
+        v-if="pendingDetailed || !isPending"
+        class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]"
+      >
         <template v-if="variant === 'pending'">
           <span
             v-if="task.scheduledDate"

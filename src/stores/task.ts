@@ -16,6 +16,7 @@ import {
 } from "@/types/task";
 import type { CreateTaskFromTemplateInput } from "@/types/template";
 import { calendarStore } from "./calendar";
+import { groupStore } from "./group";
 import { workspaceStore } from "./workspace";
 import { uiStore } from "./ui";
 
@@ -67,6 +68,7 @@ async function loadLists(): Promise<void> {
     state.pending = pending;
     state.completed = completed;
     state.terminated = terminated;
+    groupStore.refreshIfLoaded();
     if (state.selectedId) {
       const exists =
         pending.some((t) => t.id === state.selectedId) ||
@@ -302,6 +304,48 @@ async function createSupersedingTask(
   }
 }
 
+async function createFollowingTask(
+  input: Omit<CreateRelatedTaskInput, "workspaceId">,
+): Promise<RelatedTaskResult> {
+  const wsId = activeWorkspaceId();
+  if (!wsId) {
+    const message = "请先创建或打开工作空间";
+    uiStore.toast.error(message);
+    return { detail: null, message };
+  }
+  try {
+    const detail = await taskApi.createFollowing({ ...input, workspaceId: wsId });
+    state.selectedId = detail.task.id;
+    state.detail = detail;
+    await loadLists();
+    calendarStore.refreshIfActive();
+    uiStore.toast.success("后续任务已创建");
+    return { detail };
+  } catch (err) {
+    const info = toApiError(err);
+    uiStore.toast.error(info.message);
+    return { detail: null, code: info.code, message: info.message };
+  }
+}
+
+async function setCurrentAction(taskId: string, value: string): Promise<boolean> {
+  const detail = await updateTask({ id: taskId, currentAction: value.trim() });
+  if (detail) {
+    uiStore.toast.success(value.trim() ? "当前行动已更新" : "当前行动已清空");
+    return true;
+  }
+  return false;
+}
+
+async function setTaskGroup(taskId: string, groupId: string | null): Promise<boolean> {
+  const detail = await updateTask({ id: taskId, groupId });
+  if (detail) {
+    uiStore.toast.success(groupId ? "已移动到事项" : "已移出事项");
+    return true;
+  }
+  return false;
+}
+
 async function updateCompletionNote(note: string): Promise<boolean> {
   const wsId = activeWorkspaceId();
   const taskId = state.selectedId;
@@ -401,6 +445,36 @@ async function deleteNote(id: string): Promise<boolean> {
     await taskApi.deleteNote(wsId, id);
     await reloadSelected();
     uiStore.toast.success("过程记录已删除");
+    return true;
+  } catch (err) {
+    uiStore.toast.error(errorMessage(err));
+    return false;
+  }
+}
+
+// ---- 附件 ----
+
+async function addAttachments(noteId: string, sourcePaths: string[]): Promise<boolean> {
+  const wsId = activeWorkspaceId();
+  if (!wsId || !sourcePaths.length) return false;
+  try {
+    const list = await taskApi.addAttachments(wsId, noteId, sourcePaths);
+    await reloadSelected();
+    uiStore.toast.success(`已添加 ${list.length} 个附件`);
+    return true;
+  } catch (err) {
+    uiStore.toast.error(errorMessage(err));
+    return false;
+  }
+}
+
+async function deleteAttachment(id: string): Promise<boolean> {
+  const wsId = activeWorkspaceId();
+  if (!wsId) return false;
+  try {
+    await taskApi.deleteAttachment(wsId, id);
+    await reloadSelected();
+    uiStore.toast.success("附件已删除");
     return true;
   } catch (err) {
     uiStore.toast.error(errorMessage(err));
@@ -591,12 +665,17 @@ export const taskStore = {
   restoreTask,
   createDerivedTask,
   createSupersedingTask,
+  createFollowingTask,
+  setCurrentAction,
+  setTaskGroup,
   updateCompletionNote,
   deleteTask,
   createTaskFromTemplate,
   addNote,
   updateNote,
   deleteNote,
+  addAttachments,
+  deleteAttachment,
   addStep,
   updateStep,
   deleteStep,

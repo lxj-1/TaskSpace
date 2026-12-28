@@ -22,6 +22,8 @@ export interface TaskEditorState {
   taskId: string | null;
   /** 新建待办时预填的计划日期（YYYY-MM-DD） */
   scheduledDate: string | null;
+  /** 新建待办时预选的事项 ID（从事项详情页创建时自动继承） */
+  presetGroupId: string | null;
 }
 
 const state = reactive({
@@ -32,6 +34,7 @@ const state = reactive({
     mode: "create",
     taskId: null,
     scheduledDate: null,
+    presetGroupId: null,
   } as TaskEditorState,
 });
 
@@ -76,11 +79,15 @@ export const uiStore = {
     state.workspaceModal.open = false;
   },
 
-  openTaskCreate(scheduledDate: string | null = null) {
+  openTaskCreate(
+    scheduledDate: string | null = null,
+    presetGroupId: string | null = null,
+  ) {
     state.taskEditor.open = true;
     state.taskEditor.mode = "create";
     state.taskEditor.taskId = null;
     state.taskEditor.scheduledDate = scheduledDate;
+    state.taskEditor.presetGroupId = presetGroupId;
   },
 
   openTaskEdit(taskId: string) {
@@ -88,6 +95,7 @@ export const uiStore = {
     state.taskEditor.mode = "edit";
     state.taskEditor.taskId = taskId;
     state.taskEditor.scheduledDate = null;
+    state.taskEditor.presetGroupId = null;
   },
 
   closeTaskEditor() {

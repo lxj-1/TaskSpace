@@ -3,14 +3,17 @@ import { computed, ref, watch } from "vue";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import Modal from "@/components/common/Modal.vue";
+import { groupStore } from "@/stores/group";
 import { taskStore } from "@/stores/task";
+import { uiStore } from "@/stores/ui";
 import type { Task } from "@/types/task";
 import { fromDateTimeLocal } from "@/utils/format";
+import { groupDisplayName } from "@/utils/group";
 
 const props = withDefaults(
   defineProps<{
     open: boolean;
-    mode: "derived" | "superseding";
+    mode: "derived" | "superseding" | "following";
     source: Task | null;
     /** 原任务未完成步骤数量（用于衍生任务复制选项提示） */
     unfinishedStepCount?: number;
@@ -27,14 +30,70 @@ const scheduledDate = ref("");
 const dueInput = ref("");
 const note = ref("");
 const copySteps = ref(true);
+const currentAction = ref("");
+/** 所属事项选择：inherit（默认继承原事项；原任务无事项时自动创建未命名事项） / none（不归入） / 具体事项 ID */
+const groupSelection = ref<string>("inherit");
+/** 本次创建的幂等键：弹窗打开时生成一次，重复点击 / 重试复用，避免重复事项与任务 */
+const requestId = ref("");
 const busy = ref(false);
 const error = ref("");
 const conflictMessage = ref("");
 const needConfirm = ref(false);
 
+function newRequestId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // 回退到时间 + 随机数
+  }
+  return `rel-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 const isDerived = computed(() => props.mode === "derived");
+const isFollowing = computed(() => props.mode === "following");
 const dialogTitle = computed(() =>
-  isDerived.value ? "创建衍生任务" : "创建替代任务",
+  isFollowing.value
+    ? "创建后续任务"
+    : isDerived.value
+      ? "创建衍生任务"
+      : "创建替代任务",
+);
+const groups = computed(() => groupStore.state.groups);
+const sourceGroup = computed(() => {
+  const id = props.source?.groupId;
+  if (!id) return null;
+  return groups.value.find((g) => g.id === id) ?? null;
+});
+const sourceGroupName = computed(() =>
+  sourceGroup.value ? groupDisplayName(sourceGroup.value) : "",
+);
+const inheritLabel = computed(() =>
+  sourceGroup.value
+    ? `将自动归入事项「${sourceGroupName.value}」`
+    : "自动创建未命名事项（原任务和新任务都会归入其中）",
+);
+const groupHint = computed(() => {
+  const selection = groupSelection.value;
+  if (selection === "inherit") {
+    return sourceGroup.value
+      ? "新任务将自动归入此事项，原任务归属不变。"
+      : "将自动创建一个未命名事项，原任务和新任务都会归入其中；事项名称可稍后补充。";
+  }
+  if (selection === "none") {
+    return "新任务不归入任何事项，原任务归属不变。";
+  }
+  return sourceGroup.value
+    ? "新任务将归入所选事项，原任务仍留在原事项，不会合并事项。"
+    : "新任务将归入所选事项，原任务保持未归类，不会自动迁移原任务。";
+});
+const submitLabel = computed(() =>
+  isFollowing.value
+    ? "创建后续任务"
+    : isDerived.value
+      ? "创建衍生任务"
+      : "创建替代任务",
 );
 
 function reset(): void {
@@ -46,6 +105,9 @@ function reset(): void {
   dueInput.value = "";
   note.value = "";
   copySteps.value = true;
+  currentAction.value = "";
+  groupSelection.value = "inherit";
+  requestId.value = newRequestId();
   busy.value = false;
   error.value = "";
   conflictMessage.value = "";
@@ -55,7 +117,10 @@ function reset(): void {
 watch(
   () => [props.open, props.mode, props.source?.id] as const,
   ([open]) => {
-    if (open) reset();
+    if (open) {
+      reset();
+      if (!groupStore.state.loaded) void groupStore.loadGroups();
+    }
   },
 );
 
@@ -83,6 +148,7 @@ async function submit(confirmed = false): Promise<void> {
   }
   error.value = "";
   busy.value = true;
+  const gid = groupSelection.value;
   const payload = {
     sourceTaskId: src.id,
     title: trimmedTitle,
@@ -93,12 +159,27 @@ async function submit(confirmed = false): Promise<void> {
     note: note.value.trim() || null,
     copyUnfinishedSteps: isDerived.value && copySteps.value,
     confirmExistingSupersede: confirmed,
+    groupId: gid === "inherit" ? undefined : gid === "none" ? null : gid,
+    currentAction: currentAction.value.trim() || undefined,
+    requestId: requestId.value,
   };
   const result = isDerived.value
     ? await taskStore.createDerivedTask(payload)
-    : await taskStore.createSupersedingTask(payload);
+    : isFollowing.value
+      ? await taskStore.createFollowingTask(payload)
+      : await taskStore.createSupersedingTask(payload);
   busy.value = false;
   if (result.detail) {
+    // 默认路径下原任务没有有效事项时，后端会自动创建未命名事项并将两者归入：
+    // 新任务归属了一个不同于原任务原 groupId 的事项即可判定。
+    const autoCreatedUnnamedGroup =
+      gid === "inherit" &&
+      !!result.detail.task.groupId &&
+      result.detail.task.groupId !== src.groupId;
+    if (autoCreatedUnnamedGroup) {
+      void groupStore.loadGroups();
+      uiStore.toast.success("已创建未命名事项，原任务和新任务已归入");
+    }
     emit("close");
     return;
   }
@@ -126,6 +207,9 @@ async function submit(confirmed = false): Promise<void> {
         <template v-if="isDerived">
           基于原任务「{{ source?.title }}」创建一个新任务，原任务状态保持不变；新任务会记录“衍生自原任务”的关系。
         </template>
+        <template v-else-if="isFollowing">
+          创建一个自然承接「{{ source?.title }}」的后续任务：只表达工作顺序与脉络，不改变原任务状态，也不要求原任务已完成。
+        </template>
         <template v-else>
           创建一个新任务替代「{{ source?.title }}」：新任务创建后，原任务将自动标记为「已替代」并取消未触发提醒。此操作不可自动撤回。
         </template>
@@ -142,6 +226,33 @@ async function submit(confirmed = false): Promise<void> {
           placeholder="请输入新任务标题"
           @keydown.enter.prevent="submit()"
         />
+      </div>
+
+      <div>
+        <label class="label" for="relation-action">当前行动（可选）</label>
+        <input
+          id="relation-action"
+          v-model="currentAction"
+          class="input"
+          type="text"
+          maxlength="500"
+          placeholder="例如：先确认初始化时序和电源配置"
+          autocomplete="off"
+        />
+      </div>
+
+      <div>
+        <label class="label" for="relation-group">所属事项</label>
+        <select id="relation-group" v-model="groupSelection" class="input">
+          <option value="inherit">{{ inheritLabel }}</option>
+          <option value="none">不归入任何事项</option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">
+            {{ groupDisplayName(g) }}
+          </option>
+        </select>
+        <p class="mt-1 text-[11px] leading-4 text-slate-400">
+          {{ groupHint }}
+        </p>
       </div>
 
       <div>
@@ -260,7 +371,7 @@ async function submit(confirmed = false): Promise<void> {
         :disabled="busy"
         @click="submit(false)"
       >
-        {{ busy ? "创建中…" : isDerived ? "创建衍生任务" : "创建替代任务" }}
+        {{ busy ? "创建中…" : submitLabel }}
       </button>
     </template>
   </Modal>

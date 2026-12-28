@@ -6,6 +6,9 @@ use tempfile::TempDir;
 
 use crate::agent::AgentAccess;
 use crate::database::{open_connection, WorkspaceDb};
+use crate::models::group::{CreateTaskGroupInput, UpdateTaskGroupInput};
+use crate::services::attachment_service::AttachmentService;
+use crate::services::backup_service::backup_attachments_dir;
 use crate::errors::AppError;
 use crate::models::calendar::{
     CalendarDaySummary, CalendarRangeQuery, CalendarRangeResult, CalendarTaskItem,
@@ -23,9 +26,13 @@ use crate::models::template::{
 };
 use crate::services::backup_service::BackupService;
 use crate::services::calendar_service::CalendarService;
+use crate::services::group_service::GroupService;
 use crate::services::note_service::NoteService;
 use crate::services::reminder_service::ReminderService;
 use crate::services::search_service::{SearchFields, SearchQuery, SearchResult, SearchService, SearchStatus};
+use crate::services::settings_service::{
+    AppearanceMode, SettingsService, TaskListDisplayMode, UpdateTaskSettingsInput,
+};
 use crate::services::step_service::StepService;
 use crate::services::task_service::TaskService;
 use crate::services::template_service::TemplateService;
@@ -55,6 +62,8 @@ fn create_input(title: &str) -> CreateTaskInput {
         template_id: None,
         completed_step_ids: vec![],
         scheduled_date: None,
+        group_id: None,
+        current_action: None,
     }
 }
 
@@ -171,6 +180,8 @@ fn update_task_fields_and_events() {
             due_at: Some(Some(due)),
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(detail.task.title, "新标题");
@@ -199,6 +210,8 @@ fn update_task_fields_and_events() {
             due_at: None,
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(detail.task.due_at, Some(due));
@@ -216,6 +229,8 @@ fn update_task_fields_and_events() {
             due_at: None,
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(detail.events.len(), event_count);
@@ -231,6 +246,8 @@ fn update_task_fields_and_events() {
             due_at: Some(None),
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(detail.task.due_at, None);
@@ -258,6 +275,8 @@ fn update_task_rejects_empty_title() {
             due_at: None,
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap_err();
     assert!(matches!(err, AppError::InvalidInput(_)));
@@ -303,6 +322,8 @@ fn complete_and_reopen_task() {
             due_at: None,
             completion_note: Some("已交付并归档".into()),
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(edited.task.completion_note, "已交付并归档");
@@ -326,6 +347,8 @@ fn complete_and_reopen_task() {
             due_at: None,
             completion_note: Some("x".into()),
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap_err();
     assert!(matches!(err, AppError::InvalidInput(_)));
@@ -712,6 +735,8 @@ fn create_task_from_template_copies_steps_and_is_independent() {
             reminder_at: None,
             priority: Some(1),
             completed_step_ids: vec![template.steps[0].id.clone()],
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
 
@@ -762,6 +787,8 @@ fn create_task_from_template_copies_steps_and_is_independent() {
             reminder_at: None,
             priority: None,
             completed_step_ids: vec![],
+            group_id: None,
+            current_action: None,
         })
         .unwrap_err();
     assert_eq!(err.code(), "TEMPLATE_NOT_FOUND");
@@ -941,6 +968,8 @@ fn search_index_stays_in_sync_with_mutations() {
             due_at: None,
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert!(search(&db, "alpha", SearchStatus::All, SearchFields::All).is_empty());
@@ -982,6 +1011,8 @@ fn search_index_stays_in_sync_with_mutations() {
             due_at: None,
             completion_note: Some("iota 总结".into()),
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert!(search(&db, "theta", SearchStatus::All, SearchFields::All).is_empty());
@@ -2132,6 +2163,8 @@ fn schedule_single_task_events_and_fields() {
             due_at: None,
             completion_note: None,
             scheduled_date: Some(Some(today.clone())),
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(
@@ -2148,6 +2181,8 @@ fn schedule_single_task_events_and_fields() {
             due_at: None,
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(
@@ -2342,6 +2377,9 @@ fn related_input(
         note: note.map(str::to_string),
         copy_unfinished_steps: false,
         confirm_existing_supersede: false,
+        group_id: None,
+        current_action: None,
+        request_id: None,
     }
 }
 
@@ -2786,6 +2824,8 @@ fn update_task_records_structured_change_events() {
             due_at: Some(Some(new_due)),
             completion_note: None,
             scheduled_date: None,
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     let title_event = detail
@@ -2886,6 +2926,8 @@ fn terminated_tasks_search_calendar_agent_and_templates() {
             reminder_at: None,
             priority: Some(1),
             completed_step_ids: vec![],
+            group_id: None,
+            current_action: None,
         })
         .unwrap();
     assert_eq!(from_template.task.status, STATUS_TODO);
@@ -3027,4 +3069,1154 @@ fn quick_add_context_resolves_default_last_and_first_available() {
     assert!(matches!(ctx.workspace_id.as_deref(), Some(id) if id == b.id.as_str() || id != ""));
     assert_eq!(ctx.workspace_id.as_deref(), Some(b.id.as_str()));
     assert!(manager.is_open(&b.id));
+}
+
+
+// ---------------------------------------------------------------------------
+// V1.3：事项、当前行动、FOLLOWS、附件、备份与 AgentAccess
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v13_group_crud_events_and_delete_releases_tasks() {
+    let (_dir, db) = test_db();
+    let groups = GroupService::new(db.clone());
+    let tasks = TaskService::new(db.clone());
+
+    let created_group = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "  SSD1963 驱动  ".into(),
+            description: Some("显示驱动开发".into()),
+        })
+        .unwrap();
+    assert_eq!(created_group.name, "SSD1963 驱动");
+    assert_eq!(created_group.description, "显示驱动开发");
+    assert_eq!(created_group.task_total, 0);
+
+    let mut input = create_input("确认初始化时序");
+    input.group_id = Some(created_group.id.clone());
+    input.current_action = Some("先确认 SSD1963 初始化时序".into());
+    let task = tasks.create_task(input).unwrap();
+    assert_eq!(task.task.group_id.as_deref(), Some(created_group.id.as_str()));
+    assert_eq!(task.task.current_action, "先确认 SSD1963 初始化时序");
+    assert!(task
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_GROUP_CHANGED" && e.payload["new_group_id"] == created_group.id));
+    assert!(task
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_CURRENT_ACTION_CHANGED"
+            && e.payload["new_current_action"] == "先确认 SSD1963 初始化时序"));
+
+    let detail = groups.get_group(&created_group.id).unwrap();
+    assert_eq!(detail.tasks.len(), 1);
+    assert_eq!(detail.group.task_total, 1);
+    assert_eq!(detail.group.task_pending, 1);
+    assert_eq!(detail.group.task_completed, 0);
+    assert!(detail.group.last_activity_at >= detail.group.created_at);
+
+    // 部分更新只修改名称，保留描述
+    let updated = groups
+        .update_group(UpdateTaskGroupInput {
+            workspace_id: "ws".into(),
+            id: created_group.id.clone(),
+            name: Some("SSD1963 显示屏驱动".into()),
+            description: None,
+        })
+        .unwrap();
+    assert_eq!(updated.name, "SSD1963 显示屏驱动");
+    assert_eq!(updated.description, "显示驱动开发");
+
+    let timeline = groups.timeline(&created_group.id).unwrap();
+    assert!(timeline
+        .iter()
+        .any(|t| t.source == "group" && t.event_type == "GROUP_CREATED"));
+    assert!(timeline
+        .iter()
+        .any(|t| t.source == "group" && t.event_type == "GROUP_UPDATED"));
+    assert!(timeline
+        .iter()
+        .any(|t| t.source == "task"
+            && t.event_type == "TASK_CREATED"
+            && t.task_id.as_deref() == Some(task.task.id.as_str())));
+
+    // 删除事项：任务保留但变为未归类，记录事件；事项不可再访问
+    groups.delete_group(&created_group.id).unwrap();
+    assert!(groups.list_groups().unwrap().is_empty());
+    assert_eq!(
+        groups.get_group(&created_group.id).unwrap_err().code(),
+        "GROUP_NOT_FOUND"
+    );
+    let released = tasks.get_task(&task.task.id).unwrap();
+    assert!(released.task.group_id.is_none());
+    assert!(released.events.iter().any(|e| {
+        e.event_type == "TASK_GROUP_CHANGED" && e.payload["reason"] == "group_deleted"
+    }));
+
+    // 无效事项 / 空名称校验
+    let mut bad = create_input("无效事项任务");
+    bad.group_id = Some("not-exists".into());
+    assert_eq!(tasks.create_task(bad).unwrap_err().code(), "GROUP_NOT_FOUND");
+    let err = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "   ".into(),
+            description: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, AppError::InvalidInput(_)));
+}
+
+#[test]
+fn v13_current_action_and_group_updates_record_events() {
+    let (_dir, db) = test_db();
+    let service = TaskService::new(db.clone());
+    let group = GroupService::new(db.clone())
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "事项 A".into(),
+            description: None,
+        })
+        .unwrap();
+    let task = create_task(&db, "当前行动任务");
+    assert_eq!(task.task.current_action, "");
+    assert!(task.task.group_id.is_none());
+
+    // 反序列化语义：省略 = 不修改；null = 移出事项；空字符串 = 清空当前行动
+    let missing: UpdateTaskInput =
+        serde_json::from_str(r#"{"workspaceId":"ws","id":"t"}"#).unwrap();
+    assert!(missing.group_id.is_none());
+    assert!(missing.current_action.is_none());
+    let cleared: UpdateTaskInput =
+        serde_json::from_str(r#"{"workspaceId":"ws","id":"t","groupId":null,"currentAction":""}"#)
+            .unwrap();
+    assert_eq!(cleared.group_id, Some(None));
+    assert_eq!(cleared.current_action.as_deref(), Some(""));
+
+    let updated = service
+        .update_task(UpdateTaskInput {
+            workspace_id: "ws".into(),
+            id: task.task.id.clone(),
+            title: None,
+            description: None,
+            priority: None,
+            due_at: None,
+            completion_note: None,
+            scheduled_date: None,
+            group_id: Some(Some(group.id.clone())),
+            current_action: Some("  下一步：验证刷新率  ".into()),
+        })
+        .unwrap();
+    assert_eq!(updated.task.group_id.as_deref(), Some(group.id.as_str()));
+    assert_eq!(updated.task.current_action, "下一步：验证刷新率");
+    assert!(updated
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_GROUP_CHANGED"
+            && e.payload["new_group_id"] == group.id
+            && e.payload["new_group_name"] == "事项 A"));
+    assert!(updated
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_CURRENT_ACTION_CHANGED"
+            && e.payload["old_current_action"] == ""
+            && e.payload["new_current_action"] == "下一步：验证刷新率"));
+
+    // 列表摘要同步包含当前行动与事项
+    let summaries = service.list_pending().unwrap();
+    let summary = summaries.iter().find(|t| t.id == task.task.id).unwrap();
+    assert_eq!(summary.current_action, "下一步：验证刷新率");
+    assert_eq!(summary.group_id.as_deref(), Some(group.id.as_str()));
+
+    // 清空当前行动并移出事项
+    let cleared_task = service
+        .update_task(UpdateTaskInput {
+            workspace_id: "ws".into(),
+            id: task.task.id.clone(),
+            title: None,
+            description: None,
+            priority: None,
+            due_at: None,
+            completion_note: None,
+            scheduled_date: None,
+            group_id: Some(None),
+            current_action: Some("   ".into()),
+        })
+        .unwrap();
+    assert!(cleared_task.task.group_id.is_none());
+    assert_eq!(cleared_task.task.current_action, "");
+    assert!(cleared_task
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_CURRENT_ACTION_CHANGED"
+            && e.payload["old_current_action"] == "下一步：验证刷新率"
+            && e.payload["new_current_action"] == ""));
+
+    // 当前行动超长被拒绝
+    let too_long = "x".repeat(crate::services::task_service::MAX_CURRENT_ACTION + 1);
+    let err = service
+        .update_task(UpdateTaskInput {
+            workspace_id: "ws".into(),
+            id: task.task.id.clone(),
+            title: None,
+            description: None,
+            priority: None,
+            due_at: None,
+            completion_note: None,
+            scheduled_date: None,
+            group_id: None,
+            current_action: Some(too_long),
+        })
+        .unwrap_err();
+    assert!(matches!(err, AppError::InvalidInput(_)));
+}
+
+#[test]
+fn v13_follows_relation_keeps_source_state_and_inherits_group() {
+    let (_dir, db) = test_db();
+    let service = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+    let group_a = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "事项 A".into(),
+            description: None,
+        })
+        .unwrap();
+    let group_b = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "事项 B".into(),
+            description: None,
+        })
+        .unwrap();
+
+    let mut input = create_input("完成 SSD1963 驱动");
+    input.group_id = Some(group_a.id.clone());
+    let source = service.create_task(input).unwrap();
+
+    // 默认继承原任务事项
+    let mut follow_input = related_input(&source.task.id, "优化刷新性能", Some("承接驱动工作"));
+    follow_input.current_action = Some("先分析刷新瓶颈".into());
+    let follow = service.create_following_task(follow_input).unwrap();
+    assert_eq!(follow.task.group_id.as_deref(), Some(group_a.id.as_str()));
+    assert_eq!(follow.task.current_action, "先分析刷新瓶颈");
+    assert_eq!(follow.task.status, STATUS_TODO);
+
+    // 原任务状态不变，并记录后续任务事件与关系事件
+    let source_detail = service.get_task(&source.task.id).unwrap();
+    assert_eq!(source_detail.task.status, STATUS_TODO);
+    assert!(source_detail.events.iter().any(|e| e.event_type == "TASK_FOLLOW_UP_CREATED"
+        && e.payload["follow_up_task_id"] == follow.task.id));
+    assert!(source_detail
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_RELATION_CREATED"
+            && e.payload["relation_type"] == "FOLLOWS"
+            && e.payload["role"] == "target"));
+    assert!(source_detail.relations.iter().any(|r| r.relation_type == "FOLLOWS"
+        && r.role == "target"
+        && r.related_task_id == follow.task.id));
+    assert!(follow.relations.iter().any(|r| r.relation_type == "FOLLOWS"
+        && r.role == "source"
+        && r.related_task_id == source.task.id));
+
+    // 已完成任务也允许创建后续任务，且原任务保持已完成
+    service
+        .complete_task(CompleteTaskInput {
+            workspace_id: "ws".into(),
+            id: source.task.id.clone(),
+            completion_note: None,
+        })
+        .unwrap();
+    let mut second = related_input(&source.task.id, "增加 JPEG 解码", None);
+    second.group_id = Some(Some(group_b.id.clone()));
+    let second_follow = service.create_following_task(second).unwrap();
+    assert_eq!(second_follow.task.group_id.as_deref(), Some(group_b.id.as_str()));
+    let source_after = service.get_task(&source.task.id).unwrap();
+    assert_eq!(source_after.task.status, STATUS_COMPLETED);
+    assert_eq!(
+        source_after
+            .relations
+            .iter()
+            .filter(|r| r.relation_type == "FOLLOWS")
+            .count(),
+        2
+    );
+
+    // 明确不继承事项
+    let mut third = related_input(&source.task.id, "独立后续任务", None);
+    third.group_id = Some(None);
+    let third_follow = service.create_following_task(third).unwrap();
+    assert!(third_follow.task.group_id.is_none());
+
+    // 事项关系视图：内部关系包含事项内任务间的关系，跨事项关系进入 external
+    let detail = groups.get_group(&group_a.id).unwrap();
+    assert!(detail
+        .relations
+        .iter()
+        .any(|r| r.relation_type == "FOLLOWS"
+            && r.source_task_id == follow.task.id
+            && r.target_task_id == source.task.id));
+    assert!(detail
+        .external_relations
+        .iter()
+        .any(|r| r.source_task_id == second_follow.task.id));
+
+    // 指定不存在的目标事项被拒绝
+    let mut bad = related_input(&source.task.id, "坏事项", None);
+    bad.group_id = Some(Some("missing-group".into()));
+    assert_eq!(
+        service.create_following_task(bad).unwrap_err().code(),
+        "GROUP_NOT_FOUND"
+    );
+
+    // 衍生 / 替代任务同样默认继承事项
+    let derived = service
+        .create_derived_task(related_input(&source.task.id, "衍生任务", None))
+        .unwrap();
+    assert_eq!(derived.task.group_id.as_deref(), Some(group_a.id.as_str()));
+}
+
+#[test]
+fn v13_attachments_lifecycle_preview_and_integrity() {
+    let (dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let notes = NoteService::new(db.clone());
+    let attachments = AttachmentService::new(db.clone());
+    let workspace_dir = dir.path();
+
+    let task = create_task(&db, "带附件的任务");
+    let note = notes.add_note(&task.task.id, "测试截图").unwrap();
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let png_path = src_dir.path().join("截图.png");
+    let png_bytes = b"\\x89PNG\\r\\n\\x1a\\nfake-png-content";
+    std::fs::write(&png_path, png_bytes).unwrap();
+
+    let added = attachments
+        .add_attachments(&note.id, vec![png_path.to_string_lossy().to_string()])
+        .unwrap();
+    assert_eq!(added.len(), 1);
+    let att = &added[0];
+    assert_eq!(att.original_name, "截图.png");
+    assert_eq!(att.mime_type, "image/png");
+    assert_eq!(att.file_size, png_bytes.len() as i64);
+    assert_eq!(att.sha256.len(), 64);
+    assert!(att.relative_path.starts_with("attachments/"));
+    assert!(att.file_exists);
+
+    // 物理文件已复制到工作空间附件目录，源文件保留
+    let stored_path = workspace_dir.join(&att.relative_path);
+    assert!(stored_path.is_file());
+    assert!(png_path.is_file());
+    assert_eq!(std::fs::read(&stored_path).unwrap(), png_bytes);
+    let stored_name = att.stored_name.clone();
+
+    // 任务详情与列表包含附件元数据
+    let detail = tasks.get_task(&task.task.id).unwrap();
+    assert_eq!(detail.attachments.len(), 1);
+    assert_eq!(detail.attachments[0].id, att.id);
+    assert!(detail.attachments[0].file_exists);
+    assert_eq!(attachments.list_by_note(&note.id).unwrap().len(), 1);
+    assert!(detail.events.iter().any(|e| e.event_type == "ATTACHMENT_ADDED"));
+
+    // 图片预览返回 data URL
+    let preview = attachments.preview(&att.id).unwrap();
+    assert_eq!(preview.mime_type, "image/png");
+    assert!(preview.data_url.starts_with("data:image/png;base64,"));
+
+    // 完整性检查通过
+    let check = attachments.check_integrity().unwrap();
+    assert!(check.is_ok());
+    assert_eq!(check.total, 1);
+
+    // 物理文件丢失时检查报告 missing，且不伪造数据
+    std::fs::remove_file(&stored_path).unwrap();
+    let check = attachments.check_integrity().unwrap();
+    assert!(!check.is_ok());
+    assert_eq!(check.missing.len(), 1);
+    assert_eq!(check.missing[0].id, att.id);
+    let detail = tasks.get_task(&task.task.id).unwrap();
+    assert!(!detail.attachments[0].file_exists);
+
+    // 删除附件：元数据与事件移除
+    attachments.delete_attachment(&att.id).unwrap();
+    let detail = tasks.get_task(&task.task.id).unwrap();
+    assert!(detail.attachments.is_empty());
+    assert!(detail.events.iter().any(|e| e.event_type == "ATTACHMENT_DELETED"));
+
+    // 删除说明记录时联动清理物理附件
+    let att2 = attachments
+        .add_attachments(&note.id, vec![src_dir.path().join("截图.png").to_string_lossy().to_string()])
+        .unwrap();
+    let stored2 = workspace_dir.join(&att2[0].relative_path);
+    assert!(stored2.is_file());
+    notes.delete_note(&note.id).unwrap();
+    assert!(!stored2.exists());
+    let detail = tasks.get_task(&task.task.id).unwrap();
+    assert!(detail.attachments.is_empty());
+    assert!(detail.events.iter().any(|e| e.event_type == "ATTACHMENT_DELETED"
+        && e.payload["reason"] == "note_deleted"));
+    assert!(detail
+        .events
+        .iter()
+        .any(|e| e.event_type == "NOTE_DELETED" && e.payload["attachment_count"] == 1));
+
+    // 不存在的文件被拒绝
+    let note2 = notes.add_note(&task.task.id, "另一条说明").unwrap();
+    let err = attachments
+        .add_attachments(&note2.id, vec!["Z:/definitely/not/exist.pdf".to_string()])
+        .unwrap_err();
+    assert!(matches!(err, AppError::InvalidInput(_) | AppError::Io(_)));
+    let _ = stored_name;
+}
+
+#[test]
+fn v13_backup_and_restore_includes_attachments() {
+    let (_config, data, manager) = test_manager();
+    let parent = data.path().to_string_lossy().to_string();
+    let backups = BackupService::new(manager.clone());
+    let backup_dir = tempfile::tempdir().unwrap();
+
+    let ws = manager.create_workspace("AttachWs", &parent).unwrap();
+    let db = manager.get_open_db(&ws.id).unwrap();
+    let task = TaskService::new(db.clone())
+        .create_task(create_input("附件备份任务"))
+        .unwrap();
+    let note = NoteService::new(db.clone())
+        .add_note(&task.task.id, "带图说明")
+        .unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("a.txt");
+    std::fs::write(&src_file, b"attachment-backup-content").unwrap();
+    let att = AttachmentService::new(db.clone())
+        .add_attachments(&note.id, vec![src_file.to_string_lossy().to_string()])
+        .unwrap()
+        .remove(0);
+
+    let backup = backups
+        .backup_workspace(&ws.id, &backup_dir.path().to_string_lossy())
+        .unwrap();
+    let backup_db = std::path::PathBuf::from(&backup.path);
+    let att_dir = backup_attachments_dir(&backup_db);
+    assert!(att_dir.is_dir());
+    let inner_rel = att
+        .relative_path
+        .strip_prefix("attachments/")
+        .unwrap()
+        .to_string();
+    assert!(att_dir.join(&inner_rel).is_file());
+
+    let verification = backups.verify_backup(&backup.path).unwrap();
+    assert!(verification.valid, "{}", verification.message);
+    assert_eq!(verification.attachment_count, 1);
+    assert!(verification.missing_attachments.is_empty());
+
+    // 恢复到新目录，附件物理文件一并恢复
+    let restore_root = tempfile::tempdir().unwrap();
+    let dest = restore_root.path().join("AttachWs_restored");
+    let restored = backups
+        .restore_workspace(&backup.path, &dest.to_string_lossy())
+        .unwrap();
+    let restored_db = manager.get_open_db(&restored.id).unwrap();
+    let detail = TaskService::new(restored_db.clone())
+        .get_task(&task.task.id)
+        .unwrap();
+    assert_eq!(detail.attachments.len(), 1);
+    assert!(detail.attachments[0].file_exists);
+    let restored_file = std::path::Path::new(&restored.workspace_path)
+        .join(&detail.attachments[0].relative_path);
+    assert!(restored_file.is_file());
+    assert_eq!(
+        std::fs::read(&restored_file).unwrap(),
+        b"attachment-backup-content"
+    );
+    let check = AttachmentService::new(restored_db)
+        .check_integrity()
+        .unwrap();
+    assert!(check.is_ok());
+
+    // 备份包中缺少附件文件：校验仍有效并给出缺失提示，恢复后标记缺失但不阻塞打开
+    std::fs::remove_file(att_dir.join(&inner_rel)).unwrap();
+    let verification = backups.verify_backup(&backup.path).unwrap();
+    assert!(verification.valid);
+    assert_eq!(verification.missing_attachments, vec!["a.txt".to_string()]);
+    assert!(verification.message.contains("缺少 1 个附件文件"));
+    let dest_missing = restore_root.path().join("AttachWs_missing");
+    let restored_missing = backups
+        .restore_workspace(&backup.path, &dest_missing.to_string_lossy())
+        .unwrap();
+    let restored_missing_db = manager.get_open_db(&restored_missing.id).unwrap();
+    let detail = TaskService::new(restored_missing_db.clone())
+        .get_task(&task.task.id)
+        .unwrap();
+    assert_eq!(detail.attachments.len(), 1);
+    assert!(!detail.attachments[0].file_exists);
+}
+
+#[test]
+fn v13_settings_task_settings_defaults_and_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = SettingsService::new(dir.path().to_path_buf());
+    let settings = service.get();
+    assert!(!settings.task_settings.require_task_group);
+    assert_eq!(
+        settings.task_settings.task_list_display_mode,
+        TaskListDisplayMode::TwoLevel
+    );
+
+    // 旧配置缺失 taskSettings 时使用默认值
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r##"{"version":1,"appearance":{"mode":"light","accentColor":"#123456"}}"##,
+    )
+    .unwrap();
+    let loaded = service.get();
+    assert!(!loaded.task_settings.require_task_group);
+    assert_eq!(
+        loaded.task_settings.task_list_display_mode,
+        TaskListDisplayMode::TwoLevel
+    );
+
+    // 更新并持久化，保留原有外观设置
+    let updated = service
+        .update_task_settings(UpdateTaskSettingsInput {
+            require_task_group: true,
+            task_list_display_mode: TaskListDisplayMode::Compact,
+        })
+        .unwrap();
+    assert!(updated.task_settings.require_task_group);
+    assert_eq!(
+        updated.task_settings.task_list_display_mode,
+        TaskListDisplayMode::Compact
+    );
+    assert_eq!(updated.appearance.mode, AppearanceMode::Light);
+    let reloaded = SettingsService::new(dir.path().to_path_buf()).get();
+    assert!(reloaded.task_settings.require_task_group);
+    assert_eq!(
+        reloaded.task_settings.task_list_display_mode,
+        TaskListDisplayMode::Compact
+    );
+
+    // 非法展示模式回退默认两级模式，不影响其他字段
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r##"{"version":1,"appearance":{"mode":"dark","accentColor":"#123456"},"taskSettings":{"requireTaskGroup":true,"taskListDisplayMode":"bogus"}}"##,
+    )
+    .unwrap();
+    let loaded = service.get();
+    assert!(loaded.task_settings.require_task_group);
+    assert_eq!(
+        loaded.task_settings.task_list_display_mode,
+        TaskListDisplayMode::TwoLevel
+    );
+}
+
+#[test]
+fn v13_agent_access_reads_groups_attachments_and_current_action() {
+    let (_config, data, manager) = test_manager();
+    let parent = data.path().to_string_lossy().to_string();
+    let ws = manager.create_workspace("AgentV13", &parent).unwrap();
+    let db = manager.get_open_db(&ws.id).unwrap();
+    let group = GroupService::new(db.clone())
+        .create_group(CreateTaskGroupInput {
+            workspace_id: ws.id.clone(),
+            name: "Agent 事项".into(),
+            description: Some("只读访问".into()),
+        })
+        .unwrap();
+    let mut input = create_input("Agent 任务");
+    input.group_id = Some(group.id.clone());
+    input.current_action = Some("读取当前行动".into());
+    let task = TaskService::new(db.clone()).create_task(input).unwrap();
+    let note = NoteService::new(db.clone())
+        .add_note(&task.task.id, "过程说明")
+        .unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("spec.txt");
+    std::fs::write(&src_file, b"spec").unwrap();
+    let att = AttachmentService::new(db.clone())
+        .add_attachments(&note.id, vec![src_file.to_string_lossy().to_string()])
+        .unwrap()
+        .remove(0);
+
+    let agent = AgentAccess::new(manager.clone());
+    let groups = agent.list_groups(&ws.id).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Agent 事项");
+    let detail = agent.get_group(&ws.id, &group.id).unwrap();
+    assert_eq!(detail.tasks.len(), 1);
+    assert_eq!(agent.get_group_tasks(&ws.id, &group.id).unwrap().len(), 1);
+    assert!(!agent.get_group_timeline(&ws.id, &group.id).unwrap().is_empty());
+    assert_eq!(
+        agent.get_task_current_action(&ws.id, &task.task.id).unwrap(),
+        "读取当前行动"
+    );
+    let task_attachments = agent.get_task_attachments(&ws.id, &task.task.id).unwrap();
+    assert_eq!(task_attachments.len(), 1);
+    assert_eq!(task_attachments[0].id, att.id);
+    // 相对路径位于工作空间 attachments 目录下，不暴露绝对路径
+    assert!(task_attachments[0].relative_path.starts_with("attachments/"));
+    assert!(!task_attachments[0].relative_path.contains(':'));
+
+    // 关闭 Agent 访问后，新增只读接口同样被拒绝
+    manager.set_agent_access(&ws.id, false).unwrap();
+    assert_eq!(
+        agent.list_groups(&ws.id).unwrap_err().code(),
+        "AGENT_ACCESS_DENIED"
+    );
+    assert_eq!(
+        agent
+            .get_task_attachments(&ws.id, &task.task.id)
+            .unwrap_err()
+            .code(),
+        "AGENT_ACCESS_DENIED"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// V1.3.1：创建关联任务时自动创建或继承事项
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v131_related_tasks_inherit_existing_group_without_creating_group() {
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+    let group = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "已有事项".into(),
+            description: None,
+        })
+        .unwrap();
+    let mut input = create_input("原任务");
+    input.group_id = Some(group.id.clone());
+    let source = tasks.create_task(input).unwrap();
+
+    let follow = tasks
+        .create_following_task(related_input(&source.task.id, "后续任务", None))
+        .unwrap();
+    let derived = tasks
+        .create_derived_task(related_input(&source.task.id, "衍生任务", None))
+        .unwrap();
+    let mut supersede_input = related_input(&source.task.id, "替代任务", None);
+    supersede_input.confirm_existing_supersede = true;
+    let superseded = tasks.create_superseding_task(supersede_input).unwrap();
+
+    for detail in [&follow, &derived, &superseded] {
+        assert_eq!(detail.task.group_id.as_deref(), Some(group.id.as_str()));
+        assert!(detail.events.iter().any(|e| {
+            e.event_type == "TASK_GROUP_CHANGED" && e.payload["new_group_name"] == "已有事项"
+        }));
+    }
+    // 不创建新事项，原任务归属不变
+    let list = groups.list_groups().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(!list[0].is_unnamed);
+    let source_after = tasks.get_task(&source.task.id).unwrap();
+    assert_eq!(source_after.task.group_id.as_deref(), Some(group.id.as_str()));
+    assert_eq!(source_after.task.status, STATUS_SUPERSEDED);
+    let detail = groups.get_group(&group.id).unwrap();
+    assert_eq!(detail.group.task_total, 4);
+    assert_eq!(detail.tasks.len(), 4);
+}
+
+#[test]
+fn v131_related_tasks_create_unnamed_group_when_source_ungrouped() {
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+
+    // FOLLOWS：原任务未归类
+    let source_follow = create_task(&db, "未归类后续原任务");
+    assert!(source_follow.task.group_id.is_none());
+    let follow = tasks
+        .create_following_task(related_input(&source_follow.task.id, "后续任务", None))
+        .unwrap();
+    let group_id = follow.task.group_id.clone().expect("自动创建未命名事项并归入新任务");
+    let source_after = tasks.get_task(&source_follow.task.id).unwrap();
+    assert_eq!(source_after.task.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(source_after.task.status, STATUS_TODO);
+
+    let group_detail = groups.get_group(&group_id).unwrap();
+    assert!(group_detail.group.is_unnamed);
+    assert_eq!(group_detail.group.name, "");
+    assert_eq!(group_detail.group.task_total, 2);
+    assert_eq!(group_detail.group.task_pending, 2);
+    assert_eq!(group_detail.tasks.len(), 2);
+
+    // 事件：新事项创建、原任务归入、新任务创建 / 归入、关系建立，并共享 operation_id
+    let group_timeline = groups.timeline(&group_id).unwrap();
+    let created_event = group_timeline
+        .iter()
+        .find(|e| e.source == "group" && e.event_type == "GROUP_CREATED")
+        .expect("事项创建事件");
+    assert_eq!(created_event.payload["is_unnamed"], true);
+    assert_eq!(created_event.payload["auto_created"], true);
+    assert_eq!(
+        created_event.payload["source_task_id"],
+        source_follow.task.id.as_str()
+    );
+    let op_id = created_event.payload["operation_id"]
+        .as_str()
+        .expect("operation_id")
+        .to_string();
+    let source_group_event = source_after
+        .events
+        .iter()
+        .find(|e| e.event_type == "TASK_GROUP_CHANGED")
+        .expect("原任务归入事项事件");
+    assert!(source_group_event.payload["old_group_id"].is_null());
+    assert_eq!(
+        source_group_event.payload["new_group_id"],
+        group_id.as_str()
+    );
+    assert_eq!(source_group_event.payload["new_group_name"], "");
+    assert_eq!(source_group_event.payload["operation_id"], op_id.as_str());
+    let follow_group_event = follow
+        .events
+        .iter()
+        .find(|e| e.event_type == "TASK_GROUP_CHANGED")
+        .expect("新任务归入事项事件");
+    assert_eq!(follow_group_event.payload["new_group_id"], group_id.as_str());
+    assert_eq!(follow_group_event.payload["new_group_name"], "");
+    assert_eq!(follow_group_event.payload["operation_id"], op_id.as_str());
+    let relation_event = follow
+        .events
+        .iter()
+        .find(|e| e.event_type == "TASK_RELATION_CREATED")
+        .expect("关系创建事件");
+    assert_eq!(relation_event.payload["relation_type"], "FOLLOWS");
+    assert_eq!(relation_event.payload["operation_id"], op_id.as_str());
+
+    // 事项时间线包含事项创建、原任务加入、新任务加入与关系建立
+    assert!(group_timeline.iter().any(|e| {
+        e.source == "task"
+            && e.event_type == "TASK_GROUP_CHANGED"
+            && e.task_id.as_deref() == Some(source_follow.task.id.as_str())
+    }));
+    assert!(group_timeline.iter().any(|e| {
+        e.source == "task"
+            && e.event_type == "TASK_CREATED"
+            && e.task_id.as_deref() == Some(follow.task.id.as_str())
+    }));
+    assert!(group_timeline.iter().any(|e| {
+        e.source == "task"
+            && e.event_type == "TASK_GROUP_CHANGED"
+            && e.task_id.as_deref() == Some(follow.task.id.as_str())
+    }));
+    assert!(group_timeline.iter().any(|e| {
+        e.source == "task"
+            && e.event_type == "TASK_RELATION_CREATED"
+            && e.task_id.as_deref() == Some(source_follow.task.id.as_str())
+    }));
+
+    // DERIVED_FROM：原任务状态不变，独立创建自己的未命名事项
+    let source_derived = create_task(&db, "未归类衍生原任务");
+    let derived = tasks
+        .create_derived_task(related_input(&source_derived.task.id, "衍生任务", None))
+        .unwrap();
+    let derived_group = derived.task.group_id.clone().unwrap();
+    assert_ne!(derived_group, group_id);
+    let source_derived_after = tasks.get_task(&source_derived.task.id).unwrap();
+    assert_eq!(
+        source_derived_after.task.group_id.as_deref(),
+        Some(derived_group.as_str())
+    );
+    assert_eq!(source_derived_after.task.status, STATUS_TODO);
+    let derived_detail = groups.get_group(&derived_group).unwrap();
+    assert!(derived_detail.group.is_unnamed);
+    assert_eq!(derived_detail.group.name, "");
+    assert_eq!(derived_detail.group.task_total, 2);
+
+    // SUPERSEDES：自动创建未命名事项，同时原任务状态遵循替代规则变为 SUPERSEDED
+    let source_supersede = create_task(&db, "未归类替代原任务");
+    let superseding = tasks
+        .create_superseding_task(related_input(&source_supersede.task.id, "替代任务", None))
+        .unwrap();
+    let supersede_group = superseding.task.group_id.clone().unwrap();
+    assert_ne!(supersede_group, group_id);
+    assert_ne!(supersede_group, derived_group);
+    let source_supersede_after = tasks.get_task(&source_supersede.task.id).unwrap();
+    assert_eq!(
+        source_supersede_after.task.group_id.as_deref(),
+        Some(supersede_group.as_str())
+    );
+    assert_eq!(source_supersede_after.task.status, STATUS_SUPERSEDED);
+    assert_eq!(superseding.task.status, STATUS_TODO);
+    let supersede_detail = groups.get_group(&supersede_group).unwrap();
+    assert!(supersede_detail.group.is_unnamed);
+    assert_eq!(supersede_detail.group.task_total, 2);
+
+    // 已完成且未归类的原任务创建 FOLLOWS：自动归组但原任务仍保持已完成
+    let completed_source = create_task(&db, "已完成未归类原任务");
+    tasks
+        .complete_task(CompleteTaskInput {
+            workspace_id: "ws".into(),
+            id: completed_source.task.id.clone(),
+            completion_note: None,
+        })
+        .unwrap();
+    let completed_follow = tasks
+        .create_following_task(related_input(&completed_source.task.id, "已完成后的后续", None))
+        .unwrap();
+    let completed_group = completed_follow.task.group_id.clone().unwrap();
+    let completed_after = tasks.get_task(&completed_source.task.id).unwrap();
+    assert_eq!(completed_after.task.status, STATUS_COMPLETED);
+    assert_eq!(
+        completed_after.task.group_id.as_deref(),
+        Some(completed_group.as_str())
+    );
+    assert_ne!(completed_group, supersede_group);
+
+    // 共 4 个自动创建的未命名事项，无重复
+    assert_eq!(groups.list_groups().unwrap().len(), 4);
+}
+
+#[test]
+fn v131_naming_unnamed_group_keeps_id_tasks_and_relations() {
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+
+    let source = create_task(&db, "待命名事项原任务");
+    let follow = tasks
+        .create_following_task(related_input(&source.task.id, "待命名事项后续", None))
+        .unwrap();
+    let group_id = follow.task.group_id.clone().unwrap();
+
+    // 未命名事项提交空 / 全空白名称并修改描述：保持未命名，不变成看似已命名
+    let kept = groups
+        .update_group(UpdateTaskGroupInput {
+            workspace_id: "ws".into(),
+            id: group_id.clone(),
+            name: Some("   ".into()),
+            description: Some("稍后补充说明".into()),
+        })
+        .unwrap();
+    assert_eq!(kept.id, group_id);
+    assert!(kept.is_unnamed);
+    assert_eq!(kept.name, "");
+    assert_eq!(kept.description, "稍后补充说明");
+
+    // 设置名称：同一事项记录、ID 不变、is_unnamed 清除
+    let named = groups
+        .update_group(UpdateTaskGroupInput {
+            workspace_id: "ws".into(),
+            id: group_id.clone(),
+            name: Some("  正式名称  ".into()),
+            description: None,
+        })
+        .unwrap();
+    assert_eq!(named.id, group_id);
+    assert!(!named.is_unnamed);
+    assert_eq!(named.name, "正式名称");
+    assert_eq!(named.description, "稍后补充说明");
+
+    // 任务归属与任务关系不变
+    let source_after = tasks.get_task(&source.task.id).unwrap();
+    let follow_after = tasks.get_task(&follow.task.id).unwrap();
+    assert_eq!(source_after.task.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(follow_after.task.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(source_after.relations.len(), 1);
+    assert_eq!(follow_after.relations.len(), 1);
+    assert_eq!(follow_after.relations[0].related_task_id, source.task.id);
+
+    // 命名事件可追溯（was_unnamed / old_name 为空）
+    let timeline = groups.timeline(&group_id).unwrap();
+    let rename_event = timeline
+        .iter()
+        .filter(|e| e.source == "group" && e.event_type == "GROUP_UPDATED")
+        .find(|e| e.payload["was_unnamed"] == true)
+        .expect("命名事件");
+    assert_eq!(rename_event.payload["old_name"], "");
+    assert_eq!(rename_event.payload["new_name"], "正式名称");
+
+    // 已命名事项提交空 / 全空白名称被拒绝，不会变成伪未命名
+    let err = groups
+        .update_group(UpdateTaskGroupInput {
+            workspace_id: "ws".into(),
+            id: group_id.clone(),
+            name: Some("   ".into()),
+            description: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, AppError::InvalidInput(_)));
+    let unchanged = groups.list_groups().unwrap();
+    assert_eq!(unchanged.len(), 1);
+    assert!(!unchanged[0].is_unnamed);
+    assert_eq!(unchanged[0].name, "正式名称");
+
+    // 普通新建事项仍要求非空名称，且创建即为已命名
+    let normal = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "普通事项".into(),
+            description: None,
+        })
+        .unwrap();
+    assert!(!normal.is_unnamed);
+    assert!(matches!(
+        groups
+            .create_group(CreateTaskGroupInput {
+                workspace_id: "ws".into(),
+                name: "  ".into(),
+                description: None,
+            })
+            .unwrap_err(),
+        AppError::InvalidInput(_)
+    ));
+}
+
+#[test]
+fn v131_explicit_group_selection_does_not_move_source() {
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+    let group_x = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "事项 X".into(),
+            description: None,
+        })
+        .unwrap();
+    let group_y = groups
+        .create_group(CreateTaskGroupInput {
+            workspace_id: "ws".into(),
+            name: "事项 Y".into(),
+            description: None,
+        })
+        .unwrap();
+
+    // 原任务未归类，用户主动指定其他已有事项：新任务进入该事项，原任务保持未归类，不创建未命名事项
+    let source = create_task(&db, "未归类原任务");
+    let mut selected = related_input(&source.task.id, "归入事项 X 的衍生任务", None);
+    selected.group_id = Some(Some(group_x.id.clone()));
+    let derived = tasks.create_derived_task(selected).unwrap();
+    assert_eq!(derived.task.group_id.as_deref(), Some(group_x.id.as_str()));
+    let source_after = tasks.get_task(&source.task.id).unwrap();
+    assert!(source_after.task.group_id.is_none());
+    assert!(!source_after
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_GROUP_CHANGED"));
+    assert_eq!(groups.list_groups().unwrap().len(), 2);
+
+    // 原任务未归类，用户明确选择“不归入任何事项”：不创建事项、不迁移原任务
+    let mut none_input = related_input(&source.task.id, "不归入的后续任务", None);
+    none_input.group_id = Some(None);
+    let follow = tasks.create_following_task(none_input).unwrap();
+    assert!(follow.task.group_id.is_none());
+    assert!(tasks.get_task(&source.task.id).unwrap().task.group_id.is_none());
+    assert_eq!(groups.list_groups().unwrap().len(), 2);
+
+    // 原任务已有事项，用户指定另一个事项：新任务进入所选事项，原任务留在原事项，不合并事项
+    let mut grouped_input = create_input("事项 X 原任务");
+    grouped_input.group_id = Some(group_x.id.clone());
+    let grouped_source = tasks.create_task(grouped_input).unwrap();
+    let mut switch_input = related_input(&grouped_source.task.id, "改投事项 Y 的后续任务", None);
+    switch_input.group_id = Some(Some(group_y.id.clone()));
+    let switched = tasks.create_following_task(switch_input).unwrap();
+    assert_eq!(switched.task.group_id.as_deref(), Some(group_y.id.as_str()));
+    let grouped_source_after = tasks.get_task(&grouped_source.task.id).unwrap();
+    assert_eq!(
+        grouped_source_after.task.group_id.as_deref(),
+        Some(group_x.id.as_str())
+    );
+    let x_detail = groups.get_group(&group_x.id).unwrap();
+    let y_detail = groups.get_group(&group_y.id).unwrap();
+    assert_eq!(x_detail.group.task_total, 2);
+    assert_eq!(y_detail.group.task_total, 1);
+
+    // 指定不存在的目标事项仍被拒绝，且不留下事项或归属变化
+    let mut bad = related_input(&source.task.id, "坏事项", None);
+    bad.group_id = Some(Some("missing-group".into()));
+    assert_eq!(
+        tasks.create_following_task(bad).unwrap_err().code(),
+        "GROUP_NOT_FOUND"
+    );
+    assert_eq!(groups.list_groups().unwrap().len(), 2);
+    assert!(tasks.get_task(&source.task.id).unwrap().task.group_id.is_none());
+}
+
+#[test]
+fn v131_failed_related_task_rolls_back_unnamed_group_and_source_group() {
+    // 模拟关系写入失败：新任务、关系、事件、自动事项与原任务归组整体回滚
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+    let source = create_task(&db, "无事项原任务");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_relation_insert BEFORE INSERT ON task_relations
+             BEGIN SELECT RAISE(ABORT, 'simulated relation failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut failed_input = related_input(&source.task.id, "衍生失败", None);
+    failed_input.request_id = Some("req-retry-after-failure".into());
+    assert!(tasks.create_derived_task(failed_input).is_err());
+
+    assert!(groups.list_groups().unwrap().is_empty());
+    let source_after = tasks.get_task(&source.task.id).unwrap();
+    assert!(source_after.task.group_id.is_none());
+    assert_eq!(source_after.task.status, STATUS_TODO);
+    assert!(source_after.relations.is_empty());
+    assert!(!source_after
+        .events
+        .iter()
+        .any(|e| e.event_type == "TASK_GROUP_CHANGED"));
+    assert_eq!(tasks.list_pending().unwrap().len(), 1);
+
+    // 失败不占用幂等键：移除故障后同一请求键可正常创建
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_relation_insert;")?;
+        Ok(())
+    })
+    .unwrap();
+    let mut retry_input = related_input(&source.task.id, "衍生成功", None);
+    retry_input.request_id = Some("req-retry-after-failure".into());
+    let created = tasks.create_derived_task(retry_input).unwrap();
+    let group_id = created.task.group_id.clone().unwrap();
+    assert_eq!(groups.list_groups().unwrap().len(), 1);
+    assert_eq!(
+        tasks.get_task(&source.task.id).unwrap().task.group_id.as_deref(),
+        Some(group_id.as_str())
+    );
+
+    // 模拟替代流程中原任务状态更新失败：自动事项与归组同样回滚
+    let (_dir2, db2) = test_db();
+    let tasks2 = TaskService::new(db2.clone());
+    let groups2 = GroupService::new(db2.clone());
+    let source2 = create_task(&db2, "无事项替代原任务");
+    db2.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER fail_supersede_update BEFORE UPDATE ON tasks
+             WHEN NEW.status = 4
+             BEGIN SELECT RAISE(ABORT, 'simulated status failure'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(tasks2
+        .create_superseding_task(related_input(&source2.task.id, "替代失败", None))
+        .is_err());
+    assert!(groups2.list_groups().unwrap().is_empty());
+    let source2_after = tasks2.get_task(&source2.task.id).unwrap();
+    assert!(source2_after.task.group_id.is_none());
+    assert_eq!(source2_after.task.status, STATUS_TODO);
+    assert!(source2_after.relations.is_empty());
+    assert_eq!(tasks2.list_pending().unwrap().len(), 1);
+}
+
+#[test]
+fn v131_related_task_request_id_is_idempotent() {
+    let (_dir, db) = test_db();
+    let tasks = TaskService::new(db.clone());
+    let groups = GroupService::new(db.clone());
+    let source = create_task(&db, "幂等原任务");
+
+    let mut first_input = related_input(&source.task.id, "幂等后续任务", None);
+    first_input.request_id = Some("req-follow-1".into());
+    let first = tasks.create_following_task(first_input).unwrap();
+    let mut retry_input = related_input(&source.task.id, "幂等后续任务", None);
+    retry_input.request_id = Some("req-follow-1".into());
+    let second = tasks.create_following_task(retry_input).unwrap();
+    assert_eq!(first.task.id, second.task.id);
+
+    // 不重复创建事项、任务与关系
+    let list = groups.list_groups().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_unnamed);
+    assert_eq!(list[0].task_total, 2);
+    assert_eq!(tasks.list_pending().unwrap().len(), 2);
+    let source_after = tasks.get_task(&source.task.id).unwrap();
+    assert_eq!(source_after.relations.len(), 1);
+
+    // 不同的请求键视为新的操作
+    let mut third_input = related_input(&source.task.id, "第二个后续任务", None);
+    third_input.request_id = Some("req-follow-2".into());
+    let third = tasks.create_following_task(third_input).unwrap();
+    assert_ne!(third.task.id, first.task.id);
+    assert_eq!(third.task.group_id, first.task.group_id);
+    assert_eq!(groups.list_groups().unwrap().len(), 1);
+    assert_eq!(tasks.get_task(&source.task.id).unwrap().relations.len(), 2);
+
+    // 空白请求键视为未提供（保持旧行为，可创建新任务）
+    let mut blank_input = related_input(&source.task.id, "空白请求键任务", None);
+    blank_input.request_id = Some("   ".into());
+    let blank = tasks.create_following_task(blank_input).unwrap();
+    assert_ne!(blank.task.id, third.task.id);
+
+    // SUPERSEDES 幂等重放发生在 SUPERSEDE_EXISTS 校验之前：重复提交直接返回已创建任务
+    let source2 = create_task(&db, "幂等替代原任务");
+    let mut sup_input = related_input(&source2.task.id, "幂等替代任务", None);
+    sup_input.request_id = Some("req-supersede-1".into());
+    let sup_first = tasks.create_superseding_task(sup_input).unwrap();
+    let mut sup_retry = related_input(&source2.task.id, "幂等替代任务", None);
+    sup_retry.request_id = Some("req-supersede-1".into());
+    let sup_second = tasks.create_superseding_task(sup_retry).unwrap();
+    assert_eq!(sup_first.task.id, sup_second.task.id);
+    let source2_after = tasks.get_task(&source2.task.id).unwrap();
+    assert_eq!(source2_after.relations.len(), 1);
+    assert_eq!(source2_after.task.status, STATUS_SUPERSEDED);
+    assert_eq!(groups.list_groups().unwrap().len(), 2);
+}
+
+#[test]
+fn v131_backup_restore_and_agent_read_preserve_unnamed_group() {
+    let (_config, data, manager) = test_manager();
+    let parent = data.path().to_string_lossy().to_string();
+    let backups = BackupService::new(manager.clone());
+    let backup_dir = tempfile::tempdir().unwrap();
+
+    let ws = manager.create_workspace("UnnamedGroupWs", &parent).unwrap();
+    let db = manager.get_open_db(&ws.id).unwrap();
+    let tasks = TaskService::new(db.clone());
+    let source = tasks.create_task(create_input("备份用未归类原任务")).unwrap();
+    let follow = tasks
+        .create_following_task(related_input(&source.task.id, "备份用后续任务", None))
+        .unwrap();
+    let group_id = follow.task.group_id.clone().unwrap();
+
+    // AgentAccess 只读查询可看到未命名事项与其成员任务
+    let agent = AgentAccess::new(manager.clone());
+    let agent_groups = agent.list_groups(&ws.id).unwrap();
+    assert_eq!(agent_groups.len(), 1);
+    assert!(agent_groups[0].is_unnamed);
+    assert_eq!(agent_groups[0].name, "");
+    assert_eq!(agent_groups[0].task_total, 2);
+    let agent_detail = agent.get_group(&ws.id, &group_id).unwrap();
+    assert!(agent_detail.group.is_unnamed);
+    assert_eq!(agent_detail.tasks.len(), 2);
+
+    let backup = backups
+        .backup_workspace(&ws.id, &backup_dir.path().to_string_lossy())
+        .unwrap();
+    let verification = backups.verify_backup(&backup.path).unwrap();
+    assert!(verification.valid, "{}", verification.message);
+
+    let restore_root = tempfile::tempdir().unwrap();
+    let dest = restore_root.path().join("restored");
+    let restored = backups
+        .restore_workspace(&backup.path, &dest.to_string_lossy())
+        .unwrap();
+    assert_eq!(restored.id, ws.id);
+    let restored_db = manager.get_open_db(&ws.id).unwrap();
+    let restored_groups = GroupService::new(restored_db.clone());
+    let group_detail = restored_groups.get_group(&group_id).unwrap();
+    assert!(group_detail.group.is_unnamed);
+    assert_eq!(group_detail.group.name, "");
+    assert_eq!(group_detail.group.task_total, 2);
+    let restored_tasks = TaskService::new(restored_db);
+    let source_restored = restored_tasks.get_task(&source.task.id).unwrap();
+    assert_eq!(source_restored.task.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(source_restored.relations.len(), 1);
+    assert_eq!(source_restored.relations[0].relation_type, "FOLLOWS");
+    let follow_restored = restored_tasks.get_task(&follow.task.id).unwrap();
+    assert_eq!(follow_restored.task.group_id.as_deref(), Some(group_id.as_str()));
 }

@@ -76,6 +76,12 @@ pub enum AppError {
     #[error("说明记录不存在")]
     NoteNotFound,
 
+    #[error("事项不存在")]
+    TaskGroupNotFound,
+
+    #[error("附件不存在")]
+    AttachmentNotFound,
+
     #[error("步骤不存在")]
     StepNotFound,
 
@@ -130,6 +136,8 @@ impl AppError {
             AppError::SupersedeExists(_) => "SUPERSEDE_EXISTS",
             AppError::ShortcutUnavailable(_) => "SHORTCUT_UNAVAILABLE",
             AppError::NoteNotFound => "NOTE_NOT_FOUND",
+            AppError::TaskGroupNotFound => "GROUP_NOT_FOUND",
+            AppError::AttachmentNotFound => "ATTACHMENT_NOT_FOUND",
             AppError::StepNotFound => "STEP_NOT_FOUND",
             AppError::TemplateNotFound => "TEMPLATE_NOT_FOUND",
             AppError::ReminderNotFound => "REMINDER_NOT_FOUND",

@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 
 import AppIcon from "@/components/common/AppIcon.vue";
 import Modal from "@/components/common/Modal.vue";
+import { groupStore } from "@/stores/group";
+import { settingsStore } from "@/stores/settings";
 import { taskStore } from "@/stores/task";
 import type { TaskTemplate } from "@/types/template";
 import { fromDateTimeLocal } from "@/utils/format";
+import { groupDisplayName } from "@/utils/group";
 
 const props = defineProps<{
   open: boolean;
@@ -16,13 +19,19 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const router = useRouter();
+const NEW_GROUP = "__new__";
 const form = reactive({
   title: "",
   description: "",
   dueAt: "",
   reminderAt: "",
   priority: 0,
+  currentAction: "",
+  groupId: "",
+  newGroupName: "",
 });
+const groups = computed(() => groupStore.state.groups);
+const requireGroup = computed(() => settingsStore.requireTaskGroup.value);
 const completedStepIds = ref<string[]>([]);
 const error = ref("");
 const busy = ref(false);
@@ -36,9 +45,14 @@ watch(
     form.dueAt = "";
     form.reminderAt = "";
     form.priority = 0;
+    form.currentAction = "";
+    form.groupId = "";
+    form.newGroupName = "";
     completedStepIds.value = [];
     error.value = "";
     busy.value = false;
+    void groupStore.loadGroups();
+    void settingsStore.ensureSettings();
   },
 );
 
@@ -64,6 +78,26 @@ async function submit() {
       return;
     }
   }
+  let groupId: string | null = null;
+  if (form.groupId === NEW_GROUP) {
+    const newName = form.newGroupName.trim();
+    if (!newName) {
+      error.value = "请输入新事项名称";
+      return;
+    }
+    const created = await groupStore.createGroup(newName);
+    if (!created) {
+      error.value = "新建事项失败，请重试";
+      return;
+    }
+    groupId = created.id;
+  } else {
+    groupId = form.groupId || null;
+  }
+  if (requireGroup.value && !groupId) {
+    error.value = "请选择所属事项，或新建一个事项";
+    return;
+  }
   busy.value = true;
   const created = await taskStore.createTaskFromTemplate({
     templateId: props.template.id,
@@ -73,6 +107,8 @@ async function submit() {
     reminderAt,
     priority: form.priority,
     completedStepIds: [...completedStepIds.value],
+    groupId,
+    currentAction: form.currentAction.trim() || null,
   });
   busy.value = false;
   if (created) {
@@ -111,6 +147,39 @@ async function submit() {
           v-model="form.description"
           class="input min-h-[64px] resize-y leading-5"
           maxlength="20000"
+        />
+      </div>
+
+      <div>
+        <label class="label" for="tpl-task-action">当前行动（可选）</label>
+        <input
+          id="tpl-task-action"
+          v-model="form.currentAction"
+          class="input"
+          type="text"
+          maxlength="500"
+          placeholder="当前最应该执行的具体行动"
+          autocomplete="off"
+        />
+      </div>
+
+      <div>
+        <label class="label" for="tpl-task-group">
+          所属事项{{ requireGroup ? " *" : "（可选）" }}
+        </label>
+        <select id="tpl-task-group" v-model="form.groupId" class="input">
+          <option value="">不归入任何事项</option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">{{ groupDisplayName(g) }}</option>
+          <option :value="NEW_GROUP">＋ 新建事项…</option>
+        </select>
+        <input
+          v-if="form.groupId === NEW_GROUP"
+          v-model="form.newGroupName"
+          class="input mt-1.5"
+          type="text"
+          maxlength="100"
+          placeholder="输入新事项名称，创建时一并创建"
+          autocomplete="off"
         />
       </div>
 

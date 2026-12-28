@@ -1,5 +1,7 @@
+pub mod attachment_service;
 pub mod backup_service;
 pub mod calendar_service;
+pub mod group_service;
 pub mod note_service;
 pub mod reminder_service;
 pub mod search_service;
